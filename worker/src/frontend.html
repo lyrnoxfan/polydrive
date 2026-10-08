@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>polydrive</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='24' fill='%233b82f6'/><circle cx='50' cy='42' r='16' fill='white' opacity='.9'/><path d='M28 78c6-14 14-20 22-20s16 6 22 20' stroke='white' stroke-width='9' fill='none' stroke-linecap='round'/></svg>">
+<style>
+:root{
+  --blue:#3b82f6; --blue-d:#2563eb; --ink:#1e3a5f; --sub:#64748b;
+  --glass:rgba(255,255,255,.62); --glass-b:rgba(255,255,255,.75);
+  --stroke:rgba(59,130,246,.18);
+}
+*{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+html,body{margin:0; min-height:100%}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  color:var(--ink);
+  background:
+    radial-gradient(1200px 600px at 85% -5%, #bfdbfe 0%, transparent 60%),
+    radial-gradient(900px 500px at -10% 20%, #e0f2fe 0%, transparent 55%),
+    radial-gradient(1000px 700px at 50% 110%, #dbeafe 0%, transparent 60%),
+    linear-gradient(180deg,#f0f7ff 0%,#e8f1fd 45%,#eef4ff 100%);
+  background-attachment:fixed;
+  min-height:100vh;
+}
+.glass{background:var(--glass); backdrop-filter:blur(18px) saturate(1.4); -webkit-backdrop-filter:blur(18px) saturate(1.4);
+  border:1px solid var(--glass-b); border-radius:20px; box-shadow:0 8px 32px rgba(59,130,246,.12), inset 0 1px 0 rgba(255,255,255,.6);}
+button{font-family:inherit}
+.btn{border:none; cursor:pointer; border-radius:14px; padding:10px 18px; font-size:15px; font-weight:600;
+  background:linear-gradient(135deg,var(--blue),var(--blue-d)); color:#fff;
+  box-shadow:0 4px 14px rgba(59,130,246,.35), inset 0 1px 0 rgba(255,255,255,.3);}
+.btn:active{transform:scale(.97)}
+.btn.ghost{background:rgba(59,130,246,.1); color:var(--blue-d); box-shadow:none}
+.btn.danger{background:rgba(239,68,68,.12); color:#dc2626; box-shadow:none}
+.btn.sm{padding:7px 12px; font-size:13px; border-radius:11px}
+input,select{width:100%; padding:12px 14px; border-radius:14px; border:1px solid var(--stroke);
+  background:rgba(255,255,255,.8); font-size:15px; color:var(--ink); outline:none}
+input:focus{border-color:var(--blue); box-shadow:0 0 0 3px rgba(59,130,246,.15)}
+label{display:block; font-size:13px; color:var(--sub); margin:12px 0 6px; font-weight:600}
+select{width:auto; padding:8px 10px; font-size:13px}
+
+/* loading */
+#view-loading{display:flex; align-items:center; justify-content:center; min-height:100vh}
+.spinner{width:44px; height:44px; border-radius:50%; border:4px solid rgba(59,130,246,.2); border-top-color:var(--blue); animation:spin 0.8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* 登录 */
+#view-login{display:none; align-items:center; justify-content:center; min-height:100vh; padding:20px}
+.login-card{width:100%; max-width:360px; padding:34px 28px; text-align:center}
+.login-card .logo{width:72px; height:72px; margin:0 auto 14px; border-radius:22px;
+  background:linear-gradient(135deg,#60a5fa,#2563eb); display:flex; align-items:center; justify-content:center;
+  box-shadow:0 10px 28px rgba(59,130,246,.4), inset 0 1px 0 rgba(255,255,255,.4);
+  color:#fff; font-size:34px; font-weight:800}
+.login-card h1{margin:0 0 4px; font-size:24px; letter-spacing:.5px}
+.login-card p{color:var(--sub); font-size:13px; margin:0 0 18px}
+#login-err{color:#dc2626; font-size:13px; min-height:20px; margin-top:10px}
+
+/* 主界面 */
+#view-main{display:none; max-width:720px; margin:0 auto; padding:14px 14px 110px}
+.topbar{position:sticky; top:10px; z-index:20; padding:12px 16px; display:flex; align-items:center; gap:10px; margin-bottom:10px}
+.topbar .t{font-size:19px; font-weight:800; letter-spacing:.5px; flex:1}
+.crumb{display:flex; align-items:center; gap:4px; flex-wrap:wrap; padding:10px 14px; margin-bottom:10px; font-size:14px}
+.crumb button{border:none; background:none; color:var(--blue-d); font-size:14px; font-weight:600; cursor:pointer; padding:4px 6px; border-radius:8px}
+.crumb button:active{background:rgba(59,130,246,.12)}
+.crumb .sep{color:var(--sub)}
+.crumb .cur{color:var(--ink); font-weight:700; padding:4px 6px}
+.toolbar{display:flex; gap:8px; align-items:center; margin-bottom:12px; flex-wrap:wrap}
+.toolbar .sp{flex:1}
+.seg{display:flex; background:rgba(59,130,246,.08); border-radius:16px; padding:4px; margin-bottom:14px; gap:4px}
+.seg button{flex:1; border:none; background:transparent; padding:10px; border-radius:12px; font-size:15px; font-weight:600; color:var(--sub); cursor:pointer}
+.seg button.on{background:rgba(255,255,255,.9); color:var(--blue-d); box-shadow:0 2px 10px rgba(59,130,246,.18)}
+.file{padding:14px 16px; margin-bottom:10px; display:flex; align-items:center; gap:12px}
+.file .ic{width:44px; height:44px; border-radius:14px; flex:none; display:flex; align-items:center; justify-content:center;
+  font-size:20px; background:linear-gradient(135deg,rgba(96,165,250,.25),rgba(37,99,235,.12)); border:1px solid var(--stroke); overflow:hidden}
+.file .ic img{width:100%; height:100%; object-fit:cover}
+.file .meta{flex:1; min-width:0}
+.file .nm{font-weight:700; font-size:15px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer}
+.file .sub{font-size:12px; color:var(--sub); margin-top:3px}
+.badge{display:inline-block; font-size:11px; font-weight:700; padding:2px 8px; border-radius:20px; margin-right:5px;
+  background:rgba(59,130,246,.12); color:var(--blue-d)}
+.badge.warn{background:rgba(245,158,11,.15); color:#b45309}
+.file .acts{display:flex; gap:6px; flex:none}
+.folder{padding:13px 16px; margin-bottom:8px; display:flex; align-items:center; gap:12px; cursor:pointer}
+.folder .ic{font-size:22px}
+.folder .nm{font-weight:700; font-size:15px; flex:1}
+.grid{display:grid; grid-template-columns:repeat(3,1fr); gap:10px}
+.gcard{padding:10px; text-align:center; cursor:pointer}
+.gcard .thumb{width:100%; aspect-ratio:1; border-radius:14px; display:flex; align-items:center; justify-content:center;
+  font-size:34px; background:linear-gradient(135deg,rgba(96,165,250,.18),rgba(37,99,235,.08)); border:1px solid var(--stroke); overflow:hidden; margin-bottom:8px}
+.gcard .thumb img{width:100%; height:100%; object-fit:cover}
+.gcard .nm{font-size:12px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.gcard .sub{font-size:10px; color:var(--sub); margin-top:2px}
+.empty{text-align:center; color:var(--sub); padding:60px 20px; font-size:14px}
+.be{padding:14px 16px; margin-bottom:10px}
+.be .row1{display:flex; align-items:center; gap:10px}
+.be .nm{font-weight:700; font-size:15px; flex:1}
+.dot{width:10px; height:10px; border-radius:50%; flex:none}
+.dot.ok{background:#22c55e; box-shadow:0 0 8px rgba(34,197,94,.7)}
+.dot.bad{background:#ef4444; box-shadow:0 0 8px rgba(239,68,68,.7)}
+.be .sub{font-size:12px; color:var(--sub); margin:6px 0 10px}
+.be .acts{display:flex; gap:6px; flex-wrap:wrap}
+.fab{position:fixed; right:20px; bottom:24px; width:62px; height:62px; border-radius:22px; border:1px solid var(--glass-b);
+  background:linear-gradient(135deg,rgba(96,165,250,.85),rgba(37,99,235,.85));
+  backdrop-filter:blur(18px); -webkit-backdrop-filter:blur(18px);
+  color:#fff; font-size:30px; font-weight:300; cursor:pointer; z-index:30;
+  box-shadow:0 12px 32px rgba(59,130,246,.45), inset 0 1px 0 rgba(255,255,255,.4);}
+.fab:active{transform:scale(.94)}
+/* 弹窗 */
+.modal-bg{position:fixed; inset:0; background:rgba(30,58,95,.32); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px);
+  display:none; align-items:flex-end; justify-content:center; z-index:50}
+.modal-bg.show{display:flex}
+.modal{width:100%; max-width:520px; max-height:86vh; overflow:auto; padding:22px 20px 28px;
+  border-radius:26px 26px 0 0; background:rgba(255,255,255,.88);
+  backdrop-filter:blur(24px) saturate(1.5); -webkit-backdrop-filter:blur(24px) saturate(1.5);
+  border:1px solid var(--glass-b); border-bottom:none}
+.modal h3{margin:0 0 6px; font-size:18px}
+.modal.center{align-self:center; border-radius:26px; margin:0 20px}
+.sheet-btn{display:block; width:100%; text-align:left; border:none; background:none; padding:15px 6px;
+  font-size:16px; color:var(--ink); cursor:pointer; border-bottom:1px solid rgba(59,130,246,.1)}
+.sheet-btn:last-child{border-bottom:none}
+.sheet-btn.danger{color:#dc2626}
+.sheet-btn:active{background:rgba(59,130,246,.08)}
+.prog{height:10px; border-radius:6px; background:rgba(59,130,246,.12); overflow:hidden; margin:12px 0 6px}
+.prog>div{height:100%; width:0%; border-radius:6px; background:linear-gradient(90deg,#60a5fa,#2563eb); transition:width .2s}
+.pstat{font-size:13px; color:var(--sub); margin-bottom:8px}
+#toast{position:fixed; left:50%; bottom:100px; transform:translateX(-50%) translateY(20px); z-index:99;
+  background:rgba(30,58,95,.88); color:#fff; padding:11px 20px; border-radius:16px; font-size:14px;
+  opacity:0; pointer-events:none; transition:all .25s; backdrop-filter:blur(10px); max-width:86vw; text-align:center}
+#toast.show{opacity:1; transform:translateX(-50%) translateY(0)}
+.rowbtns{display:flex; gap:8px; margin-top:16px}
+.rowbtns .btn{flex:1}
+.hidden{display:none!important}
+#preview-body img,#preview-body video{width:100%; border-radius:14px; max-height:60vh}
+#preview-body audio{width:100%; margin-top:10px}
+</style>
+</head>
+<body>
+
+<div id="view-loading"><div class="spinner"></div></div>
+
+<!-- 登录 -->
+<div id="view-login">
+  <div class="glass login-card">
+    <div class="logo">P</div>
+    <h1>polydrive</h1>
+    <p>输入密码进入你的云盘</p>
+    <input id="pw" type="password" placeholder="密码" autocomplete="current-password">
+    <div style="margin-top:14px"><button class="btn" style="width:100%" onclick="doLogin()">进入</button></div>
+    <div id="login-err"></div>
+  </div>
+</div>
+
+<!-- 主界面 -->
+<div id="view-main">
+  <div class="glass topbar">
+    <div class="t">polydrive</div>
+    <button class="btn ghost sm" onclick="doLogout()">退出</button>
+  </div>
+  <div class="glass crumb" id="crumb"></div>
+  <div class="seg">
+    <button id="tab-files" class="on" onclick="showTab('files')">文件</button>
+    <button id="tab-bes" onclick="showTab('bes')">存储后端</button>
+  </div>
+  <div id="pane-files">
+    <div class="toolbar">
+      <button class="btn ghost sm" onclick="newFolder()">📁 新建文件夹</button>
+      <button class="btn ghost sm" onclick="backupAll()">☁️ 备份全部</button>
+      <span class="sp"></span>
+      <select id="sortsel" onchange="setSort(this.value)">
+        <option value="time_desc">时间 ↓</option>
+        <option value="time_asc">时间 ↑</option>
+        <option value="name_asc">名称 A-Z</option>
+        <option value="name_desc">名称 Z-A</option>
+        <option value="size_desc">大小 ↓</option>
+        <option value="size_asc">大小 ↑</option>
+      </select>
+      <button class="btn ghost sm" id="viewbtn" onclick="toggleView()">▦</button>
+    </div>
+    <div id="filelist"></div>
+  </div>
+  <div id="pane-bes" class="hidden">
+    <div id="belist"></div>
+    <div class="rowbtns">
+      <button class="btn ghost" onclick="openBeForm('telegram')">+ Telegram 机器人</button>
+      <button class="btn ghost" onclick="openBeForm('webdav')">+ WebDAV</button>
+    </div>
+  </div>
+</div>
+<button id="fab" class="fab hidden" onclick="pickFile()">+</button>
+<input id="fileinput" type="file" class="hidden">
+
+<!-- 上传/下载进度 -->
+<div class="modal-bg" id="m-prog"><div class="modal">
+  <h3 id="prog-title">上传中</h3>
+  <div class="prog"><div id="prog-bar"></div></div>
+  <div class="pstat" id="prog-stat"></div>
+  <div class="rowbtns"><button class="btn ghost" id="prog-close" onclick="closeModal('m-prog')">关闭</button></div>
+</div></div>
+
+<!-- 添加后端 -->
+<div class="modal-bg" id="m-be"><div class="modal">
+  <h3 id="be-title">添加 Telegram 机器人</h3>
+  <div id="be-fields"></div>
+  <div class="rowbtns">
+    <button class="btn ghost" onclick="closeModal('m-be')">取消</button>
+    <button class="btn" onclick="submitBe()">添加</button>
+  </div>
+</div></div>
+
+<!-- 操作菜单 -->
+<div class="modal-bg" id="m-act"><div class="modal">
+  <h3 id="act-title"></h3>
+  <div id="act-btns"></div>
+  <div class="rowbtns"><button class="btn ghost" onclick="closeModal('m-act')">取消</button></div>
+</div></div>
+
+<!-- 通用输入 -->
+<div class="modal-bg" id="m-prompt"><div class="modal">
+  <h3 id="prompt-title"></h3>
+  <input id="prompt-input" style="margin-top:10px">
+  <div class="rowbtns">
+    <button class="btn ghost" onclick="closeModal('m-prompt')">取消</button>
+    <button class="btn" id="prompt-ok">确定</button>
+  </div>
+</div></div>
+
+<!-- 预览 -->
+<div class="modal-bg" id="m-prev"><div class="modal center">
+  <h3 id="prev-title" style="margin-bottom:12px"></h3>
+  <div id="preview-body"></div>
+  <div class="rowbtns"><button class="btn ghost" onclick="closeModal('m-prev');$('preview-body').innerHTML=''">关闭</button></div>
+</div></div>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+let BE_TYPE='telegram';
+let curPath='/', FILES=[], FOLDERS=[];
+let sortKey=localStorage.getItem('pd_sort')||'time_desc';
+let viewMode=localStorage.getItem('pd_view')||'list';
+const linkCache={};
+
+/* ---------- 工具 ---------- */
+function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),2600);}
+function fmtSize(n){if(n<1024)return n+' B';const u=['KB','MB','GB','TB'];let i=-1;do{n/=1024;i++;}while(n>=1024&&i<u.length-1);return n.toFixed(n>=100?0:1)+' '+u[i];}
+function fmtTime(t){const d=new Date(t);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')+' '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function mimeKind(f){const m=(f.mime||'').toLowerCase(), e=(f.name.split('.').pop()||'').toLowerCase();
+  if(m.startsWith('image/')||['jpg','jpeg','png','gif','webp','bmp','svg'].includes(e))return'image';
+  if(m.startsWith('video/')||['mp4','mkv','mov','avi','webm'].includes(e))return'video';
+  if(m.startsWith('audio/')||['mp3','flac','wav','ogg','m4a'].includes(e))return'audio';
+  if(m==='application/pdf'||e==='pdf')return'pdf';
+  if(['txt','md'].includes(e))return'text';
+  return'other';}
+function ficon(name){const k=mimeKind({name});
+  return{image:'🖼️',video:'🎬',audio:'🎵',pdf:'📄',text:'📝'}[k]||({apk:'🤖',zip:'📦',rar:'📦','7z':'📦'}[(name.split('.').pop()||'').toLowerCase()]||'📁');}
+async function api(path,opt={}){
+  const r=await fetch(path,{credentials:'same-origin',headers:{'Content-Type':'application/json'},...opt});
+  if(r.status===401){showLogin();throw new Error('unauth');}
+  const t=await r.text(); let j={}; try{j=JSON.parse(t);}catch{}
+  if(!r.ok)throw new Error(j.error||('HTTP '+r.status));
+  return j;
+}
+function openModal(id){$(id).classList.add('show');}
+function closeModal(id){$(id).classList.remove('show');}
+function promptBox(title,val,cb){
+  $('prompt-title').textContent=title; $('prompt-input').value=val||'';
+  $('prompt-ok').onclick=()=>{const v=$('prompt-input').value.trim(); if(!v)return; closeModal('m-prompt'); cb(v);};
+  openModal('m-prompt'); setTimeout(()=>$('prompt-input').focus(),100);
+}
+
+/* ---------- SHA256 (流式, 纯 JS) ---------- */
+const SHA256_K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+function sha256Init(){return{h:[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19],len:0,buf:new Uint8Array(64),buflen:0};}
+function sha256Block(s,w){
+  let[a,b,c,d,e,f,g,h]=s.h;
+  for(let i=0;i<16;i++)w[i]=(s.buf[i*4]<<24)|(s.buf[i*4+1]<<16)|(s.buf[i*4+2]<<8)|s.buf[i*4+3];
+  for(let i=16;i<64;i++){const s0=((w[i-15]>>>7)|(w[i-15]<<25))^((w[i-15]>>>18)|(w[i-15]<<14))^(w[i-15]>>>3);
+    const s1=((w[i-2]>>>17)|(w[i-2]<<15))^((w[i-2]>>>19)|(w[i-2]<<13))^(w[i-2]>>>10);
+    w[i]=(w[i-16]+s0+w[i-7]+s1)|0;}
+  for(let i=0;i<64;i++){const S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7));
+    const ch=(e&f)^(~e&g);const t1=(h+S1+ch+SHA256_K[i]+w[i])|0;
+    const S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10));
+    const mj=(a&b)^(a&c)^(b&c);const t2=(S0+mj)|0;
+    h=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0;}
+  s.h[0]=(s.h[0]+a)|0;s.h[1]=(s.h[1]+b)|0;s.h[2]=(s.h[2]+c)|0;s.h[3]=(s.h[3]+d)|0;
+  s.h[4]=(s.h[4]+e)|0;s.h[5]=(s.h[5]+f)|0;s.h[6]=(s.h[6]+g)|0;s.h[7]=(s.h[7]+h)|0;
+}
+function sha256Update(s,data){s.len+=data.length;let off=0;
+  const w=new Int32Array(64);
+  while(off<data.length){const take=Math.min(64-s.buflen,data.length-off);
+    s.buf.set(data.subarray(off,off+take),s.buflen);s.buflen+=take;off+=take;
+    if(s.buflen===64){sha256Block(s,w);s.buflen=0;}}}
+function sha256Hex(s){
+  const bitLen=s.len*8;
+  const pad=new Uint8Array(s.buflen<56?56-s.buflen:120-s.buflen);
+  pad[0]=0x80; sha256Update(s,pad);
+  const lb=new Uint8Array(8); const dv=new DataView(lb.buffer);
+  dv.setUint32(0,Math.floor(bitLen/0x100000000)); dv.setUint32(4,bitLen>>>0);
+  sha256Update(s,lb);
+  return s.h.map(x=>(x>>>0).toString(16).padStart(8,'0')).join('');}
+async function fileSha256(file,onprog){
+  const s=sha256Init();const SZ=4*1024*1024;let off=0;
+  while(off<file.size){const part=file.slice(off,off+SZ);
+    sha256Update(s,new Uint8Array(await part.arrayBuffer()));
+    off+=part.size; onprog&&onprog(off/file.size);}
+  return sha256Hex(s);
+}
+
+/* ---------- 登录 ---------- */
+function showLogin(){$('view-loading').style.display='none';$('view-login').style.display='flex';$('view-main').style.display='none';$('fab').classList.add('hidden');}
+function showMain(){$('view-loading').style.display='none';$('view-login').style.display='none';$('view-main').style.display='block';$('fab').classList.remove('hidden');}
+async function doLogin(){
+  const pw=$('pw').value; $('login-err').textContent='';
+  try{const r=await fetch('/api/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw})});
+    if(!r.ok)throw new Error('密码错误');
+    $('pw').value=''; showMain(); await refreshAll();
+  }catch(e){$('login-err').textContent=e.message==='密码错误'?'密码错误':('登录失败: '+e.message);}
+}
+$('pw').addEventListener('keydown',e=>{if(e.key==='Enter')doLogin();});
+async function doLogout(){try{await fetch('/api/logout',{method:'POST',credentials:'same-origin'});}catch{} showLogin();}
+
+/* ---------- 文件浏览 ---------- */
+function showTab(t){
+  $('tab-files').classList.toggle('on',t==='files');$('tab-bes').classList.toggle('on',t==='bes');
+  $('pane-files').classList.toggle('hidden',t!=='files');$('pane-bes').classList.toggle('hidden',t!=='bes');
+  $('fab').classList.toggle('hidden',t!=='files');
+}
+function setSort(v){sortKey=v;localStorage.setItem('pd_sort',v);renderFiles();}
+function toggleView(){viewMode=viewMode==='list'?'grid':'list';localStorage.setItem('pd_view',viewMode);$('viewbtn').textContent=viewMode==='list'?'▦':'☰';renderFiles();}
+function navTo(p){curPath=p;refreshFiles();}
+function renderCrumb(){
+  const segs=curPath.split('/').filter(Boolean);
+  let h=`<button onclick="navTo('/')">🏠 根目录</button>`;
+  let acc='';
+  segs.forEach((s,i)=>{
+    acc+='/'+s;
+    h+=`<span class="sep">/</span>`;
+    h+= i===segs.length-1
+      ? `<span class="cur">${esc(s)}</span><button onclick="renameFolder('${esc(s)}')" title="重命名文件夹" style="font-size:12px">✏️</button>`
+      : `<button onclick="navTo('${esc(acc)}')">${esc(s)}</button>`;
+  });
+  $('crumb').innerHTML=h;
+}
+function sortedFiles(){
+  const[k,d]=sortKey.split('_');const dir=d==='asc'?1:-1;
+  return [...FILES].sort((a,b)=>{
+    let r=k==='name'?a.name.localeCompare(b.name,'zh'):k==='size'?a.size-b.size:a.created_at-b.created_at;
+    return r*dir;
+  });
+}
+function badges(f){
+  const reps=f.replicas||[];
+  const maxPrio=reps.length?Math.max(...reps.map(r=>r.priority)):0;
+  return reps.map(r=>{
+    const ok=r.total&&r.done>=r.total;
+    const icon=r.type==='telegram'?'🤖':'💾';
+    const star=(r.priority===maxPrio&&reps.length>1)?'⭐':'';
+    const label=star+icon+' '+esc(r.name);
+    return ok?`<span class="badge">${label}</span>`:`<span class="badge warn">${label} ${r.done}/${r.total}</span>`;
+  }).join(' ');
+}
+async function thumbUrl(f){
+  if(linkCache[f.id])return linkCache[f.id];
+  const reps=f.replicas||[];
+  const single=reps.length&&reps.every(r=>r.total===1);
+  if(mimeKind(f)!=='image'||!single)return null;
+  try{const j=await api('/api/files/'+f.id+'/link',{method:'POST'});linkCache[f.id]=j.url;return j.url;}
+  catch{return null;}
+}
+async function renderFiles(){
+  renderCrumb();
+  $('sortsel').value=sortKey; $('viewbtn').textContent=viewMode==='list'?'▦':'☰';
+  const el=$('filelist');
+  const files=sortedFiles(), folders=[...FOLDERS].sort((a,b)=>a.localeCompare(b,'zh'));
+  if(!files.length&&!folders.length){el.innerHTML='<div class="glass empty">空文件夹，点右下角 + 上传，或新建子文件夹</div>';return;}
+  let h='';
+  for(const fo of folders){
+    h+= viewMode==='list'
+      ? `<div class="glass folder" onclick="navTo('${esc(curPath==="/"?'':curPath)}/${esc(fo)}'.replace('//','/'))"><div class="ic">📁</div><div class="nm">${esc(fo)}</div><div class="acts"><button class="iconbtn" onclick="event.stopPropagation();renameFolder('${esc(fo)}')">✏️</button></div></div>`
+      : `<div class="glass gcard" onclick="navTo('${esc(curPath==="/"?'':curPath)}/${esc(fo)}'.replace('//','/'))"><div class="thumb">📁</div><div class="nm">${esc(fo)}</div></div>`;
+  }
+  if(viewMode==='grid')h+='<div class="grid">';
+  for(const f of files){
+    if(viewMode==='list'){
+      h+=`<div class="glass file"><div class="ic" id="ic-${f.id}">${ficon(f.name)}</div>
+        <div class="meta"><div class="nm" onclick="openActions('${f.id}')">${esc(f.name)}</div>
+        <div class="sub">${fmtSize(f.size)} · ${fmtTime(f.created_at)}<br>${badges(f)}</div></div>
+        <div class="acts"><button class="iconbtn" onclick="openActions('${f.id}')">⋯</button></div></div>`;
+    }else{
+      h+=`<div class="glass gcard" onclick="openActions('${f.id}')"><div class="thumb" id="th-${f.id}">${ficon(f.name)}</div><div class="nm">${esc(f.name)}</div><div class="sub">${fmtSize(f.size)}</div></div>`;
+    }
+  }
+  if(viewMode==='grid')h+='</div>';
+  el.innerHTML=h;
+  // 懒加载缩略图 (仅单分片图片)
+  if(viewMode==='grid'){
+    for(const f of files){
+      thumbUrl(f).then(u=>{
+        if(!u)return;
+        const t=$('th-'+f.id); if(t)t.innerHTML=`<img src="${u}" loading="lazy">`;
+        const ic=$('ic-'+f.id); if(ic)ic.innerHTML=`<img src="${u}" loading="lazy">`;
+      });
+    }
+  }
+}
+async function refreshFiles(){
+  const j=await api('/api/files?path='+encodeURIComponent(curPath));
+  FILES=j.files||[]; FOLDERS=j.folders||[]; curPath=j.path||curPath;
+  await renderFiles();
+}
+async function refreshAll(){await refreshFiles();await refreshBes();}
+function newFolder(){
+  promptBox('新建文件夹','',v=>{
+    if(/[\r\n\/]/.test(v)){toast('名称不能含 /');return;}
+    navTo((curPath==='/'?'':curPath)+'/'+v);
+  });
+}
+function renameFolder(old){
+  promptBox('重命名文件夹',old,v=>{
+    if(/[\r\n\/]/.test(v)){toast('名称不能含 /');return;}
+    const from=(curPath==='/'?'':curPath)+'/'+old;
+    const to=(curPath==='/'?'':curPath)+'/'+v;
+    api('/api/folders/rename',{method:'POST',body:JSON.stringify({from,to})})
+      .then(()=>{toast('已重命名');refreshFiles();}).catch(e=>toast('失败: '+e.message));
+  });
+}
+
+/* ---------- 文件操作 ---------- */
+function openActions(id){
+  const f=FILES.find(x=>x.id===id); if(!f)return;
+  $('act-title').textContent=f.name;
+  const k=mimeKind(f), canPrev=['image','video','audio'].includes(k);
+  $('act-btns').innerHTML=`
+    ${canPrev?`<button class="sheet-btn" onclick="closeModal('m-act');previewFile('${id}')">👁️ 在线预览</button>`:''}
+    <button class="sheet-btn" onclick="closeModal('m-act');dlFile('${id}')">⬇️ 下载</button>
+    <button class="sheet-btn" onclick="closeModal('m-act');copyLink('${id}')">🔗 复制直链</button>
+    <button class="sheet-btn" onclick="closeModal('m-act');backupOne('${id}')">☁️ 备份到所有仓库</button>
+    <button class="sheet-btn" onclick="closeModal('m-act');renameFile('${id}')">✏️ 重命名</button>
+    <button class="sheet-btn danger" onclick="closeModal('m-act');delFile('${id}')">🗑️ 删除</button>`;
+  openModal('m-act');
+}
+async function previewFile(id){
+  const f=FILES.find(x=>x.id===id); if(!f)return;
+  const k=mimeKind(f);
+  if(!['image','video','audio'].includes(k)){toast('该格式不支持预览');return;}
+  $('prev-title').textContent=f.name;
+  $('preview-body').innerHTML='<div class="pstat">加载中…</div>';
+  openModal('m-prev');
+  try{
+    const u=await thumbUrl(f).then(async v=>v||(await api('/api/files/'+id+'/link',{method:'POST'})).url);
+    linkCache[id]=u;
+    const tag=k==='image'?`<img src="${u}">`:k==='video'?`<video src="${u}" controls preload="metadata" playsinline></video>`:`<audio src="${u}" controls preload="metadata"></audio>`;
+    $('preview-body').innerHTML=tag;
+  }catch(e){$('preview-body').innerHTML='<div class="pstat">预览失败: '+esc(e.message)+'</div>';}
+}
+async function copyLink(id){
+  try{
+    const j=await api('/api/files/'+id+'/link',{method:'POST'});
+    linkCache[id]=j.url;
+    await navigator.clipboard.writeText(j.url).catch(async()=>{
+      const ta=document.createElement('textarea');ta.value=j.url;document.body.appendChild(ta);ta.select();
+      document.execCommand('copy');ta.remove();
+    });
+    toast('直链已复制（永久有效）');
+  }catch(e){toast('失败: '+e.message);}
+}
+async function backupOne(id){
+  try{const j=await api('/api/backup',{method:'POST',body:JSON.stringify({file_id:id})});toast(`已加入备份队列（${j.queued} 个分片）`);}
+  catch(e){toast('失败: '+e.message);}
+}
+async function backupAll(){
+  if(!confirm('把全部文件备份到所有仓库？'))return;
+  try{const j=await api('/api/backup',{method:'POST',body:JSON.stringify({all:true})});toast(`已加入备份队列（${j.queued} 个分片）`);}
+  catch(e){toast('失败: '+e.message);}
+}
+function renameFile(id){
+  const f=FILES.find(x=>x.id===id); if(!f)return;
+  promptBox('重命名',f.name,v=>{
+    api('/api/files/'+id,{method:'PUT',body:JSON.stringify({name:v})})
+      .then(()=>{toast('已重命名');refreshFiles();}).catch(e=>toast('失败: '+e.message));
+  });
+}
+async function delFile(id){
+  const f=FILES.find(x=>x.id===id);
+  if(!confirm('删除 "'+(f?f.name:id)+'"？各存储后端上的分片也会一起删。'))return;
+  try{await api('/api/files/'+id,{method:'DELETE'});toast('已删除');await refreshFiles();}
+  catch(e){toast('删除失败: '+e.message);}
+}
+async function dlFile(id){
+  const f=FILES.find(x=>x.id===id); if(!f)return;
+  const reps=f.replicas||[];
+  const total=reps.length?Math.max(...reps.map(r=>r.total)):Math.ceil(f.size/(32*1024*1024));
+  $('prog-title').textContent='下载 '+f.name; setProg(0,'准备…'); $('prog-close').style.display='none'; openModal('m-prog');
+  try{
+    const parts=[];
+    for(let i=0;i<total;i++){
+      setProg(i/total,'正在下载分片 '+(i+1)+'/'+total);
+      const r=await fetch(`/api/chunks/${f.sha256}/${i}`,{credentials:'same-origin'});
+      if(!r.ok)throw new Error('分片 '+i+' 下载失败 HTTP '+r.status);
+      parts.push(await r.blob());
+      setProg((i+1)/total,'正在下载分片 '+(i+1)+'/'+total);
+    }
+    setProg(1,'正在保存…');
+    const blob=new Blob(parts,{type:f.mime||'application/octet-stream'});
+    const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=f.name;
+    document.body.appendChild(a); a.click(); setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},4000);
+    closeModal('m-prog'); toast('下载完成');
+  }catch(e){setProg(0,'');closeModal('m-prog');toast('下载失败: '+e.message);}
+}
+
+/* ---------- 上传 ---------- */
+function pickFile(){$('fileinput').click();}
+$('fileinput').addEventListener('change',async e=>{
+  const file=e.target.files[0]; e.target.value=''; if(!file)return;
+  $('prog-title').textContent='上传 '+file.name; $('prog-close').style.display='none'; openModal('m-prog');
+  try{
+    setProg(0,'正在计算指纹…');
+    const sha=await fileSha256(file,p=>setProg(p*0.2,'正在计算指纹 '+Math.round(p*100)+'%'));
+    setProg(0.2,'正在初始化…');
+    const init=await api('/api/upload/init',{method:'POST',body:JSON.stringify({sha256:sha,name:file.name,path:curPath,size:file.size,mime:file.type||'application/octet-stream'})});
+    if(init.deduped){closeModal('m-prog');toast('秒传成功 🎉');await refreshFiles();return;}
+    const {token,chunkSize,totalChunks}=init;
+    for(let i=0;i<totalChunks;i++){
+      const part=file.slice(i*chunkSize,(i+1)*chunkSize);
+      let ok=false,last='';
+      for(let t=0;t<3&&!ok;t++){
+        try{
+          const r=await fetch(`/api/upload/${token}/chunk/${i}`,{method:'PUT',credentials:'same-origin',body:part});
+          const j=await r.json().catch(()=>({}));
+          if(!r.ok)throw new Error(j.error||('HTTP '+r.status));
+          ok=true;
+        }catch(err){last=err.message;await new Promise(r=>setTimeout(r,1500));}
+      }
+      if(!ok)throw new Error('分片 '+i+' 上传失败: '+last);
+      setProg(0.2+0.7*(i+1)/totalChunks,`正在上传分片 ${i+1}/${totalChunks}`);
+    }
+    setProg(0.95,'正在完成…');
+    await api('/api/upload/complete',{method:'POST',body:JSON.stringify({token})});
+    setProg(1,'完成'); closeModal('m-prog'); toast('上传完成 🎉'); await refreshFiles();
+  }catch(e){closeModal('m-prog'); if(e.message!=='unauth')toast('上传失败: '+e.message);}
+});
+function setProg(p,stat){$('prog-bar').style.width=Math.round(p*100)+'%';$('prog-stat').textContent=stat||'';}
+
+/* ---------- 后端管理 ---------- */
+let BES=[];
+async function refreshBes(){
+  const j=await api('/api/backends'); BES=j.backends||[];
+  const el=$('belist');
+  if(!BES.length){el.innerHTML='<div class="glass empty">还没有存储后端，先加个 Telegram 机器人</div>';return;}
+  el.innerHTML=BES.map(b=>`
+    <div class="glass be"><div class="row1">
+      <span class="dot ${b.healthy?'ok':'bad'}"></span>
+      <span class="nm">${esc(b.name)}</span>
+      <span class="badge">${b.type==='telegram'?'🤖 Telegram':'💾 WebDAV'}</span>
+    </div>
+    <div class="sub">优先级 ${b.priority} · ${b.enabled?'已启用':'已停用'}${b.last_check?' · 检查于 '+fmtTime(b.last_check):''}</div>
+    <div class="acts">
+      <button class="btn ghost sm" onclick="beCheck('${b.id}')">检查</button>
+      <button class="btn ghost sm" onclick="beToggle('${b.id}',${b.enabled?0:1})">${b.enabled?'停用':'启用'}</button>
+      <button class="btn danger sm" onclick="beDel('${b.id}','${esc(b.name)}')">删除</button>
+    </div></div>`).join('');
+}
+async function beCheck(id){try{const j=await api('/api/backends/'+id+'/check',{method:'POST'});toast(j.ok?'连接正常 ✅':'连接失败 ❌');await refreshBes();}catch(e){toast('检查失败: '+e.message);}}
+async function beToggle(id,en){try{await api('/api/backends/'+id,{method:'PUT',body:JSON.stringify({enabled:!!en})});await refreshBes();}catch(e){toast(e.message);}}
+async function beDel(id,name){if(!confirm('删除后端 "'+name+'"？其上的分片记录会清除，文件可能丢失副本。'))return;
+  try{await api('/api/backends/'+id,{method:'DELETE'});toast('已删除');await refreshBes();}catch(e){toast(e.message);}}
+function openBeForm(type){
+  BE_TYPE=type;
+  $('be-title').textContent=type==='telegram'?'添加 Telegram 机器人':'添加 WebDAV 备库';
+  $('be-fields').innerHTML=type==='telegram'?`
+    <label>名称</label><input id="bf-name" placeholder="tg-bot-2">
+    <label>Bot Token</label><input id="bf-token" placeholder="123456:ABC..." autocomplete="off">
+    <label>频道 ID</label><input id="bf-chat" placeholder="-1001234567890">
+    <label>优先级（越大越优先，最高者为主库）</label><input id="bf-prio" type="number" value="5">`
+    :`
+    <label>名称</label><input id="bf-name" placeholder="dav-bak">
+    <label>WebDAV 地址</label><input id="bf-url" placeholder="https://.../dav/">
+    <label>用户名</label><input id="bf-user" placeholder="">
+    <label>密码</label><input id="bf-pass" type="password" autocomplete="new-password">
+    <label>优先级</label><input id="bf-prio" type="number" value="1">`;
+  openModal('m-be');
+}
+async function submitBe(){
+  const g=id=>$(id)?$(id).value.trim():'';
+  try{
+    const body=BE_TYPE==='telegram'
+      ?{name:g('bf-name'),type:'telegram',botToken:g('bf-token'),chatId:g('bf-chat'),priority:parseInt(g('bf-prio'))||0}
+      :{name:g('bf-name'),type:'webdav',url:g('bf-url'),username:g('bf-user'),password:$('bf-pass').value,priority:parseInt(g('bf-prio'))||0};
+    if(!body.name)throw new Error('请填写名称');
+    const j=await api('/api/backends',{method:'POST',body:JSON.stringify(body)});
+    closeModal('m-be'); toast('添加成功 ✅（已有文件会自动补备份）'); await refreshBes();
+    const c=await api('/api/backends/'+j.id+'/check',{method:'POST'});
+    if(!c.ok)toast('已添加，但连接检查失败，请检查配置 ⚠️');
+  }catch(e){toast('添加失败: '+e.message);}
+}
+
+/* ---------- 启动 ---------- */
+(async()=>{
+  try{await api('/api/files?path='+encodeURIComponent(curPath));showMain();await refreshAll();}
+  catch(e){if(e.message!=='unauth')toast('加载失败: '+e.message);showLogin();}
+})();
+</script>
+</body>
+</html>

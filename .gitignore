@@ -1,0 +1,8 @@
+# 密钥与本地配置（绝不提交）
+worker/.dev.vars
+worker/.temp-pass
+worker/.wrangler/
+worker/__pycache__/
+worker/node_modules/
+mock/*.log
+.DS_Store

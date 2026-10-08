@@ -1,0 +1,24 @@
+name = "polydrive"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "polydrive"
+database_id = "d5bfb7bf-c1b4-4bf2-89f3-d6198e85aaf8"
+
+[[kv_namespaces]]
+binding = "SESSIONS"
+id = "02cb4acbd3a442339807f1cd497560fa"
+
+[[queues.producers]]
+binding = "REPLICATE"
+queue = "polydrive-replicate"
+
+[[queues.consumers]]
+queue = "polydrive-replicate"
+max_batch_size = 10
+max_retries = 5
+
+# [triggers]
+# crons = ["*/5 * * * *"]  # 账号 cron 配额已满，暂不启用
