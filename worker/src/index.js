@@ -142,34 +142,39 @@ async function tgFileUrl(authEnc, fileId, env) {
   return url;
 }
 
-// 按字节范围从后端拉取 [a, b]（含端点）：Telegram / WebDAV 带 Range 头；不支持则回退整块切片
+// 按字节范围从后端拉取 [a, b]（含端点）
 async function backendRange(r, sha, idx, a, b, env) {
+  const want = b - a + 1;
   if (r.btype === 'telegram') {
+    // Telegram file 接口支持 Range，直接拉需要的字节
     const url = await tgFileUrl(r.bauth, r.tg_file_id, env);
     const resp = await fetch(url, { headers: { Range: `bytes=${a}-${b}` } });
-    if (resp.status === 206) return new Uint8Array(await resp.arrayBuffer());
+    if (resp.status === 206) {
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      if (buf.byteLength === want) return buf;
+    }
     if (resp.ok) {
       const full = new Uint8Array(await resp.arrayBuffer());
-      return full.slice(a, Math.min(b + 1, full.length));
+      if (full.byteLength > b) return full.slice(a, b + 1);
     }
     throw new Error('tg file download: HTTP ' + resp.status);
   }
+  // WebDAV：imgbed 的 Range 实现不可靠（416/空包），直接整块拉取再切（和原来一致）
   const { username, password } = await decJson(r.bauth, env);
   const url = r.burl.replace(/\/+$/, '') + '/' + chunkKey(sha, idx).replace(/^\/+/, '');
-  const headers = new Headers({ Range: `bytes=${a}-${b}` });
+  const headers = new Headers();
   headers.set('Authorization', 'Basic ' + b64encodeBytes(new TextEncoder().encode(username + ':' + password)));
   const resp = await fetch(url, { headers, redirect: 'follow' });
-  if (resp.status === 206) return new Uint8Array(await resp.arrayBuffer());
-  if (resp.ok) {
-    const full = new Uint8Array(await resp.arrayBuffer());
-    return full.slice(a, Math.min(b + 1, full.length));
-  }
-  throw new Error('webdav HTTP ' + resp.status);
+  if (!resp.ok || !resp.body) throw new Error('webdav HTTP ' + resp.status);
+  const full = new Uint8Array(await resp.arrayBuffer());
+  if (full.byteLength <= b) throw new Error('webdav short read');
+  return full.slice(a, b + 1);
 }
 
 // 分片 Range 字节（含边缘缓存；内容按 sha 寻址不可变，可放心缓存）
-async function chunkRangeCached(sha, idx, a, b, r, env) {
-  const cacheKey = new Request(`https://pd-cache.internal/cr/${sha}/${idx}/${a}-${b}`);
+// cacheTag 区分后端，避免不同后端缓存串扰
+async function chunkRangeCached(cacheTag, sha, idx, a, b, r, env) {
+  const cacheKey = new Request(`https://pd-cache.internal/cr/${cacheTag}/${sha}/${idx}/${a}-${b}`);
   try {
     const hit = await caches.default.match(cacheKey);
     if (hit) return new Uint8Array(await hit.arrayBuffer());
@@ -206,25 +211,38 @@ async function serveFile(f, obj, request, env) {
   // （原来每分片 2 次 D1 + 每次 getFile，是 Range 请求慢的主因之一）
   const rows = (await env.DB.prepare(
     `SELECT c.idx, c.size AS csize, c.tg_file_id,
-            b.type AS btype, b.url AS burl, b.auth_enc AS bauth,
+            b.id AS bid, b.type AS btype, b.url AS burl, b.auth_enc AS bauth,
             b.healthy, b.priority
      FROM chunks c JOIN backends b ON c.backend_id=b.id
      WHERE c.sha256=? AND c.idx>=? AND c.idx<=? AND b.enabled=1
      ORDER BY c.idx ASC, b.healthy DESC, b.priority DESC`
   ).bind(f.sha256, sc, ec).all()).results || [];
-  const best = new Map();
-  for (const r of rows) if (!best.has(r.idx)) best.set(r.idx, r);
+  // 每分片按优先级保留候选后端列表，逐个尝试（故障转移）
+  const cands = new Map();
+  for (const r of rows) {
+    if (!cands.has(r.idx)) cands.set(r.idx, []);
+    cands.get(r.idx).push(r);
+  }
   const body = new ReadableStream({
     async start(ctrl) {
       try {
         for (let i = sc; i <= ec; i++) {
-          const r = best.get(i);
-          if (!r) throw new Error('chunk missing: ' + i);
+          const list = cands.get(i);
+          if (!list || !list.length) throw new Error('chunk missing: ' + i);
           const cs = i * chunkSize;
+          const csize = list[0].csize || chunkSize;
           const a = Math.max(0, start - cs);
-          const b = Math.min(end - cs, r.csize - 1);
+          const b = Math.min(end - cs, csize - 1);
           if (b < a) continue;
-          ctrl.enqueue(await chunkRangeCached(f.sha256, i, a, b, r, env));
+          let lastErr = '', buf = null;
+          for (const r of list) {
+            try {
+              buf = await chunkRangeCached(r.bid, f.sha256, i, a, b, r, env);
+              break;
+            } catch (e) { lastErr = e.message; }
+          }
+          if (!buf) throw new Error('chunk unavailable: ' + lastErr.slice(0, 100));
+          ctrl.enqueue(buf);
         }
         ctrl.close();
       } catch (e) { ctrl.error(e); }
