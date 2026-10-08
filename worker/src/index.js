@@ -120,68 +120,69 @@ function timingSafeEqual(a, b) {
   return d === 0;
 }
 
-// 按块取字节 (自动选健康源)
-async function fetchChunkBytes(sha, idx, env) {
-  const rows = await env.DB.prepare(
-    `SELECT c.* FROM chunks c JOIN backends b ON c.backend_id=b.id
-     WHERE c.sha256=? AND c.idx=? AND b.enabled=1 ORDER BY b.healthy DESC, b.priority DESC`
-  ).bind(sha, idx).all();
-  let lastErr = '';
-  for (const c of rows.results || []) {
-    try {
-      const be = await env.DB.prepare('SELECT * FROM backends WHERE id=?').bind(c.backend_id).first();
-      if (be.type === 'telegram') {
-        const r = await tgDownloadStream(be, c.tg_file_id, env);
-        return new Uint8Array(await r.arrayBuffer());
-      }
-      const r = await davFetch(be, chunkKey(sha, idx), { method: 'GET' }, env);
-      if (!r.ok || !r.body) { lastErr = 'webdav HTTP ' + r.status; continue; }
-      return new Uint8Array(await r.arrayBuffer());
-    } catch (e) { lastErr = e.message; }
-  }
-  throw new Error('chunk unavailable: ' + lastErr.slice(0, 100));
-}
-
-// 按字节范围取分片 [a, b]（含端点），自动选健康源。
-// 播放器 Range 探测通常只要几 KB，直接带 Range 头去后端拉，避免每次拉整个 32MB 分片导致启播慢。
-async function fetchChunkRange(sha, idx, a, b, env) {
-  const rows = await env.DB.prepare(
-    `SELECT c.* FROM chunks c JOIN backends b ON c.backend_id=b.id
-     WHERE c.sha256=? AND c.idx=? AND b.enabled=1 ORDER BY b.healthy DESC, b.priority DESC`
-  ).bind(sha, idx).all();
-  let lastErr = '';
-  for (const c of rows.results || []) {
-    try {
-      const be = await env.DB.prepare('SELECT * FROM backends WHERE id=?').bind(c.backend_id).first();
-      if (be.type === 'telegram') {
-        return await tgDownloadRange(be, c.tg_file_id, a, b, env);
-      }
-      const r = await davFetch(be, chunkKey(sha, idx), { method: 'GET', headers: { Range: `bytes=${a}-${b}` } }, env);
-      if (r.status === 206) return new Uint8Array(await r.arrayBuffer());
-      if (r.ok) { // 后端不支持 Range：整块拉回再切
-        const full = new Uint8Array(await r.arrayBuffer());
-        return full.slice(a, Math.min(b + 1, full.length));
-      }
-      lastErr = 'webdav HTTP ' + r.status; await r.arrayBuffer().catch(() => {}); continue;
-    } catch (e) { lastErr = e.message; }
-  }
-  throw new Error('chunk unavailable: ' + lastErr.slice(0, 100));
-}
-
-// Telegram 文件按 Range 拉取（file/bot 接口支持 Range；不支持则回退整块切片）
-async function tgDownloadRange(be, fileId, a, b, env) {
-  const { botToken } = await decJson(be.auth_enc, env);
+// Telegram 文件直链（file_id -> 下载 URL），边缘缓存 1 小时，省掉每次 getFile
+async function tgFileUrl(authEnc, fileId, env) {
+  const cacheKey = new Request(`https://pd-cache.internal/tg/${fileId}`);
+  try {
+    const hit = await caches.default.match(cacheKey);
+    if (hit) {
+      const u = await hit.text();
+      if (u.startsWith('https://')) return u;
+    }
+  } catch {}
+  const { botToken } = await decJson(authEnc, env);
   const info = await tgCall(botToken, 'getFile', { file_id: fileId }, env);
   if (!info.file_path) throw new Error('getFile: no file_path');
-  const r = await fetch(`${tgBase(env)}/file/bot${botToken}/${info.file_path}`, {
-    headers: { Range: `bytes=${a}-${b}` },
-  });
-  if (r.status === 206) return new Uint8Array(await r.arrayBuffer());
-  if (r.ok) {
-    const full = new Uint8Array(await r.arrayBuffer());
+  const url = `${tgBase(env)}/file/bot${botToken}/${info.file_path}`;
+  try {
+    await caches.default.put(cacheKey, new Response(url, {
+      headers: { 'Cache-Control': 'public, max-age=3600' },
+    }));
+  } catch {}
+  return url;
+}
+
+// 按字节范围从后端拉取 [a, b]（含端点）：Telegram / WebDAV 带 Range 头；不支持则回退整块切片
+async function backendRange(r, sha, idx, a, b, env) {
+  if (r.btype === 'telegram') {
+    const url = await tgFileUrl(r.bauth, r.tg_file_id, env);
+    const resp = await fetch(url, { headers: { Range: `bytes=${a}-${b}` } });
+    if (resp.status === 206) return new Uint8Array(await resp.arrayBuffer());
+    if (resp.ok) {
+      const full = new Uint8Array(await resp.arrayBuffer());
+      return full.slice(a, Math.min(b + 1, full.length));
+    }
+    throw new Error('tg file download: HTTP ' + resp.status);
+  }
+  const { username, password } = await decJson(r.bauth, env);
+  const url = r.burl.replace(/\/+$/, '') + '/' + chunkKey(sha, idx).replace(/^\/+/, '');
+  const headers = new Headers({ Range: `bytes=${a}-${b}` });
+  headers.set('Authorization', 'Basic ' + b64encodeBytes(new TextEncoder().encode(username + ':' + password)));
+  const resp = await fetch(url, { headers, redirect: 'follow' });
+  if (resp.status === 206) return new Uint8Array(await resp.arrayBuffer());
+  if (resp.ok) {
+    const full = new Uint8Array(await resp.arrayBuffer());
     return full.slice(a, Math.min(b + 1, full.length));
   }
-  throw new Error('tg file download: HTTP ' + r.status);
+  throw new Error('webdav HTTP ' + resp.status);
+}
+
+// 分片 Range 字节（含边缘缓存；内容按 sha 寻址不可变，可放心缓存）
+async function chunkRangeCached(sha, idx, a, b, r, env) {
+  const cacheKey = new Request(`https://pd-cache.internal/cr/${sha}/${idx}/${a}-${b}`);
+  try {
+    const hit = await caches.default.match(cacheKey);
+    if (hit) return new Uint8Array(await hit.arrayBuffer());
+  } catch {}
+  const buf = await backendRange(r, sha, idx, a, b, env);
+  if (buf.byteLength <= 2 * 1024 * 1024) {
+    try {
+      await caches.default.put(cacheKey, new Response(buf, {
+        headers: { 'Cache-Control': 'public, max-age=86400', 'Content-Type': 'application/octet-stream' },
+      }));
+    } catch {}
+  }
+  return buf;
 }
 
 // 整文件流式输出 (支持 Range, 用于预览/直链)
@@ -201,25 +202,29 @@ async function serveFile(f, obj, request, env) {
     }
   }
   const sc = Math.floor(start / chunkSize), ec = Math.floor(end / chunkSize);
-  // 各分片实际大小（末分片可能不足 chunkSize），用于裁剪 Range 避免 416
-  let chunkSizes = {};
-  try {
-    const r = await env.DB.prepare(
-      'SELECT idx, MAX(size) AS size FROM chunks WHERE sha256=? GROUP BY idx'
-    ).bind(f.sha256).all();
-    for (const row of r.results || []) chunkSizes[row.idx] = row.size;
-  } catch {}
+  // 一次查出范围内所有分片（含实际大小与后端凭证），每分片取最优后端
+  // （原来每分片 2 次 D1 + 每次 getFile，是 Range 请求慢的主因之一）
+  const rows = (await env.DB.prepare(
+    `SELECT c.idx, c.size AS csize, c.tg_file_id,
+            b.type AS btype, b.url AS burl, b.auth_enc AS bauth,
+            b.healthy, b.priority
+     FROM chunks c JOIN backends b ON c.backend_id=b.id
+     WHERE c.sha256=? AND c.idx>=? AND c.idx<=? AND b.enabled=1
+     ORDER BY c.idx ASC, b.healthy DESC, b.priority DESC`
+  ).bind(f.sha256, sc, ec).all()).results || [];
+  const best = new Map();
+  for (const r of rows) if (!best.has(r.idx)) best.set(r.idx, r);
   const body = new ReadableStream({
     async start(ctrl) {
       try {
         for (let i = sc; i <= ec; i++) {
+          const r = best.get(i);
+          if (!r) throw new Error('chunk missing: ' + i);
           const cs = i * chunkSize;
-          const realSize = chunkSizes[i] || chunkSize;
           const a = Math.max(0, start - cs);
-          const b = Math.min(end - cs, realSize - 1);
+          const b = Math.min(end - cs, r.csize - 1);
           if (b < a) continue;
-          const buf = await fetchChunkRange(f.sha256, i, a, b, env);
-          ctrl.enqueue(buf);
+          ctrl.enqueue(await chunkRangeCached(f.sha256, i, a, b, r, env));
         }
         ctrl.close();
       } catch (e) { ctrl.error(e); }
