@@ -142,6 +142,48 @@ async function fetchChunkBytes(sha, idx, env) {
   throw new Error('chunk unavailable: ' + lastErr.slice(0, 100));
 }
 
+// 按字节范围取分片 [a, b]（含端点），自动选健康源。
+// 播放器 Range 探测通常只要几 KB，直接带 Range 头去后端拉，避免每次拉整个 32MB 分片导致启播慢。
+async function fetchChunkRange(sha, idx, a, b, env) {
+  const rows = await env.DB.prepare(
+    `SELECT c.* FROM chunks c JOIN backends b ON c.backend_id=b.id
+     WHERE c.sha256=? AND c.idx=? AND b.enabled=1 ORDER BY b.healthy DESC, b.priority DESC`
+  ).bind(sha, idx).all();
+  let lastErr = '';
+  for (const c of rows.results || []) {
+    try {
+      const be = await env.DB.prepare('SELECT * FROM backends WHERE id=?').bind(c.backend_id).first();
+      if (be.type === 'telegram') {
+        return await tgDownloadRange(be, c.tg_file_id, a, b, env);
+      }
+      const r = await davFetch(be, chunkKey(sha, idx), { method: 'GET', headers: { Range: `bytes=${a}-${b}` } }, env);
+      if (r.status === 206) return new Uint8Array(await r.arrayBuffer());
+      if (r.ok) { // 后端不支持 Range：整块拉回再切
+        const full = new Uint8Array(await r.arrayBuffer());
+        return full.slice(a, Math.min(b + 1, full.length));
+      }
+      lastErr = 'webdav HTTP ' + r.status; await r.arrayBuffer().catch(() => {}); continue;
+    } catch (e) { lastErr = e.message; }
+  }
+  throw new Error('chunk unavailable: ' + lastErr.slice(0, 100));
+}
+
+// Telegram 文件按 Range 拉取（file/bot 接口支持 Range；不支持则回退整块切片）
+async function tgDownloadRange(be, fileId, a, b, env) {
+  const { botToken } = await decJson(be.auth_enc, env);
+  const info = await tgCall(botToken, 'getFile', { file_id: fileId }, env);
+  if (!info.file_path) throw new Error('getFile: no file_path');
+  const r = await fetch(`${tgBase(env)}/file/bot${botToken}/${info.file_path}`, {
+    headers: { Range: `bytes=${a}-${b}` },
+  });
+  if (r.status === 206) return new Uint8Array(await r.arrayBuffer());
+  if (r.ok) {
+    const full = new Uint8Array(await r.arrayBuffer());
+    return full.slice(a, Math.min(b + 1, full.length));
+  }
+  throw new Error('tg file download: HTTP ' + r.status);
+}
+
 // 整文件流式输出 (支持 Range, 用于预览/直链)
 async function serveFile(f, obj, request, env) {
   const size = obj.size, chunkSize = obj.chunk_size, total = obj.total_chunks;
@@ -159,14 +201,25 @@ async function serveFile(f, obj, request, env) {
     }
   }
   const sc = Math.floor(start / chunkSize), ec = Math.floor(end / chunkSize);
+  // 各分片实际大小（末分片可能不足 chunkSize），用于裁剪 Range 避免 416
+  let chunkSizes = {};
+  try {
+    const r = await env.DB.prepare(
+      'SELECT idx, MAX(size) AS size FROM chunks WHERE sha256=? GROUP BY idx'
+    ).bind(f.sha256).all();
+    for (const row of r.results || []) chunkSizes[row.idx] = row.size;
+  } catch {}
   const body = new ReadableStream({
     async start(ctrl) {
       try {
         for (let i = sc; i <= ec; i++) {
-          const buf = await fetchChunkBytes(f.sha256, i, env);
           const cs = i * chunkSize;
-          const s = Math.max(0, start - cs), e = Math.min(buf.byteLength, end - cs + 1);
-          if (e > s) ctrl.enqueue(buf.slice(s, e));
+          const realSize = chunkSizes[i] || chunkSize;
+          const a = Math.max(0, start - cs);
+          const b = Math.min(end - cs, realSize - 1);
+          if (b < a) continue;
+          const buf = await fetchChunkRange(f.sha256, i, a, b, env);
+          ctrl.enqueue(buf);
         }
         ctrl.close();
       } catch (e) { ctrl.error(e); }
