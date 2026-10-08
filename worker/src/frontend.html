@@ -133,6 +133,11 @@ select{width:auto; padding:8px 10px; font-size:13px}
 .hidden{display:none!important}
 #preview-body img,#preview-body video{width:100%; border-radius:14px; max-height:60vh}
 #preview-body audio{width:100%; margin-top:10px}
+.selbar{position:fixed; left:50%; transform:translateX(-50%); bottom:24px; z-index:40;
+  display:flex; gap:8px; align-items:center; padding:10px 14px; border-radius:18px}
+.selchk{width:20px; height:20px; accent-color:#3b82f6; flex:none; cursor:pointer}
+.file.sel{outline:2px solid rgba(59,130,246,.5)}
+.gcard.sel{outline:2px solid rgba(59,130,246,.5)}
 </style>
 </head>
 <body>
@@ -166,6 +171,7 @@ select{width:auto; padding:8px 10px; font-size:13px}
     <div class="toolbar">
       <button class="btn ghost sm" onclick="newFolder()">📁 新建文件夹</button>
       <button class="btn ghost sm" onclick="backupAll()">☁️ 备份全部</button>
+      <button class="btn ghost sm" id="selbtn" onclick="toggleSelMode()">☑️ 多选</button>
       <span class="sp"></span>
       <select id="sortsel" onchange="setSort(this.value)">
         <option value="time_desc">时间 ↓</option>
@@ -242,6 +248,23 @@ let curPath='/', FILES=[], FOLDERS=[];
 let sortKey=localStorage.getItem('pd_sort')||'time_desc';
 let viewMode=localStorage.getItem('pd_view')||'list';
 const linkCache={};
+/* 多选 */
+let selMode=false; const SEL=new Set();
+function toggleSelMode(){selMode=!selMode; SEL.clear();
+  $('selbtn').textContent=selMode?'✖ 退出多选':'☑️ 多选';
+  renderFiles(); renderSelBar();}
+function toggleSel(id){SEL.has(id)?SEL.delete(id):SEL.add(id); renderSelBar();
+  const c=$('sel-'+id);
+  if(c){c.checked=SEL.has(id); const row=c.closest('.file,.gcard'); if(row)row.classList.toggle('sel',SEL.has(id));}}
+function selectAllFiles(){FILES.forEach(f=>SEL.add(f.id)); renderFiles();}
+function renderSelBar(){
+  let bar=$('selbar');
+  if(!selMode){if(bar)bar.remove();return;}
+  if(!bar){bar=document.createElement('div'); bar.id='selbar'; bar.className='selbar glass'; document.body.appendChild(bar);}
+  bar.innerHTML=`<button class="btn ghost sm" onclick="selectAllFiles()">全选</button>
+    <button class="btn sm" onclick="dlSelected()" ${SEL.size?'':'disabled style="opacity:.5"'}>⬇️ 下载选中(${SEL.size})</button>
+    <button class="btn ghost sm" onclick="toggleSelMode()">取消</button>`;
+}
 
 /* ---------- 工具 ---------- */
 function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),2600);}
@@ -385,13 +408,17 @@ async function renderFiles(){
   }
   if(viewMode==='grid')h+='<div class="grid">';
   for(const f of files){
+    const sel=SEL.has(f.id);
+    const chk=selMode?`<input type="checkbox" class="selchk" id="sel-${f.id}" ${sel?'checked':''} onclick="event.stopPropagation();toggleSel('${f.id}')">`:'';
+    const click=selMode?`toggleSel('${f.id}')`:`openActions('${f.id}')`;
+    const selCls=sel?' sel':'';
     if(viewMode==='list'){
-      h+=`<div class="glass file"><div class="ic" id="ic-${f.id}">${ficon(f.name)}</div>
-        <div class="meta"><div class="nm" onclick="openActions('${f.id}')">${esc(f.name)}</div>
+      h+=`<div class="glass file${selCls}">${chk}<div class="ic" id="ic-${f.id}">${ficon(f.name)}</div>
+        <div class="meta"><div class="nm" onclick="${click}">${esc(f.name)}</div>
         <div class="sub">${fmtSize(f.size)} · ${fmtTime(f.created_at)}<br>${badges(f)}</div></div>
-        <div class="acts"><button class="iconbtn" onclick="openActions('${f.id}')">⋯</button></div></div>`;
+        ${selMode?'':'<div class="acts"><button class="iconbtn" onclick="openActions(\''+f.id+'\')">⋯</button></div>'}</div>`;
     }else{
-      h+=`<div class="glass gcard" onclick="openActions('${f.id}')"><div class="thumb" id="th-${f.id}">${ficon(f.name)}</div><div class="nm">${esc(f.name)}</div><div class="sub">${fmtSize(f.size)}</div></div>`;
+      h+=`<div class="glass gcard${selCls}" onclick="${click}"><div class="thumb" id="th-${f.id}">${ficon(f.name)}</div>${chk}<div class="nm">${esc(f.name)}</div><div class="sub">${fmtSize(f.size)}</div></div>`;
     }
   }
   if(viewMode==='grid')h+='</div>';
@@ -410,6 +437,7 @@ async function renderFiles(){
 async function refreshFiles(){
   const j=await api('/api/files?path='+encodeURIComponent(curPath));
   FILES=j.files||[]; FOLDERS=j.folders||[]; curPath=j.path||curPath;
+  SEL.clear(); if(selMode)renderSelBar(); // 换目录清空选择，避免跨目录残留
   await renderFiles();
 }
 async function refreshAll(){await refreshFiles();await refreshBes();}
@@ -490,26 +518,48 @@ async function delFile(id){
   try{await api('/api/files/'+id,{method:'DELETE'});toast('已删除');await refreshFiles();}
   catch(e){toast('删除失败: '+e.message);}
 }
-async function dlFile(id){
-  const f=FILES.find(x=>x.id===id); if(!f)return;
+async function dlFileCore(f,prefix){
   const reps=f.replicas||[];
   const total=reps.length?Math.max(...reps.map(r=>r.total)):Math.ceil(f.size/(32*1024*1024));
+  const parts=[];
+  for(let i=0;i<total;i++){
+    setProg(i/total,prefix+'正在下载分片 '+(i+1)+'/'+total);
+    const r=await fetch(`/api/chunks/${f.sha256}/${i}`,{credentials:'same-origin'});
+    if(!r.ok)throw new Error('分片 '+i+' 下载失败 HTTP '+r.status);
+    parts.push(await r.blob());
+    setProg((i+1)/total,prefix+'正在下载分片 '+(i+1)+'/'+total);
+  }
+  setProg(1,prefix+'正在保存…');
+  const blob=new Blob(parts,{type:f.mime||'application/octet-stream'});
+  const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=f.name;
+  document.body.appendChild(a); a.click(); setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},4000);
+}
+async function dlFile(id){
+  const f=FILES.find(x=>x.id===id); if(!f)return;
   $('prog-title').textContent='下载 '+f.name; setProg(0,'准备…'); $('prog-close').style.display='none'; openModal('m-prog');
   try{
-    const parts=[];
-    for(let i=0;i<total;i++){
-      setProg(i/total,'正在下载分片 '+(i+1)+'/'+total);
-      const r=await fetch(`/api/chunks/${f.sha256}/${i}`,{credentials:'same-origin'});
-      if(!r.ok)throw new Error('分片 '+i+' 下载失败 HTTP '+r.status);
-      parts.push(await r.blob());
-      setProg((i+1)/total,'正在下载分片 '+(i+1)+'/'+total);
-    }
-    setProg(1,'正在保存…');
-    const blob=new Blob(parts,{type:f.mime||'application/octet-stream'});
-    const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=f.name;
-    document.body.appendChild(a); a.click(); setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},4000);
+    await dlFileCore(f,'');
     closeModal('m-prog'); toast('下载完成');
   }catch(e){setProg(0,'');closeModal('m-prog');toast('下载失败: '+e.message);}
+}
+/** 批量下载选中文件 */
+async function dlSelected(){
+  const targets=FILES.filter(f=>SEL.has(f.id));
+  if(!targets.length){toast('请先选择文件');return;}
+  $('prog-close').style.display='none'; openModal('m-prog');
+  let done=0;
+  try{
+    for(let n=0;n<targets.length;n++){
+      const f=targets[n];
+      const prefix=`[${n+1}/${targets.length}] `;
+      $('prog-title').textContent=prefix+'下载 '+f.name; setProg(0,'准备…');
+      await dlFileCore(f,prefix);
+      done++;
+      await new Promise(r=>setTimeout(r,600)); // 给浏览器保存留间隔，避免多文件下载被拦截
+    }
+    closeModal('m-prog'); toast(`批量下载完成 (${done}/${targets.length})`);
+  }catch(e){setProg(0,'');closeModal('m-prog');toast(`批量下载中断，已完成 ${done}/${targets.length}: `+e.message);}
+  toggleSelMode();
 }
 
 /* ---------- 上传 ---------- */
