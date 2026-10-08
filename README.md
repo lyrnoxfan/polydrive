@@ -2,8 +2,6 @@
 
 个人多备份网盘：Cloudflare Workers + D1 + Queue，后端为 Telegram 机器人 / WebDAV。
 
-线上地址：https://polydrive.lyrnox.workers.dev
-
 ## 架构
 
 - **上传**：文件按 32MB 切分，只直写**最高优先级**的健康后端（主库）；主库失败自动降级。
