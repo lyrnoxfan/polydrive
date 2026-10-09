@@ -142,6 +142,62 @@ async function tgFileUrl(authEnc, fileId, env) {
   return url;
 }
 
+// Telegram webhook 密钥（由 MASTER_KEY 派生，无需额外存储）
+async function tgWebhookSecret(env) {
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(env.MASTER_KEY),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode('tg-webhook'));
+  return b64encodeBytes(new Uint8Array(sig)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// 处理 Telegram webhook 更新：频道新文件自动导入（不保留转发来源信息）
+async function handleTgUpdate(update, env) {
+  const post = update.channel_post;
+  if (!post || !post.document) return;
+  const chatId = String(post.chat.id);
+  // 只处理已配置的 Telegram 存储频道
+  const backends = await env.DB.prepare(
+    "SELECT id, auth_enc FROM backends WHERE type='telegram' AND enabled=1"
+  ).all();
+  let backendId = null;
+  for (const b of backends.results || []) {
+    try {
+      const { chatId: cid } = await decJson(b.auth_enc, env);
+      if (String(cid) === chatId) { backendId = b.id; break; }
+    } catch {}
+  }
+  if (!backendId) return;
+  await importTgDocument(post.document, backendId, env);
+}
+
+// 导入 Telegram 频道的 document：直接引用 file_id，不重新上传；
+// 用 file_unique_id 生成标识，不下载也能入库（不保留转发来源）
+async function importTgDocument(doc, backendId, env) {
+  const fileId = doc.file_id, uniq = doc.file_unique_id;
+  if (!fileId || !uniq) return;
+  const sha = 'tgimport:' + uniq;
+  const now = Date.now();
+  const name = String(doc.file_name || 'unnamed').slice(0, 200);
+  const size = doc.file_size || 0;
+  const mime = doc.mime_type || '';
+  const exists = await env.DB.prepare('SELECT sha256 FROM objects WHERE sha256=?').bind(sha).first();
+  if (!exists) {
+    await env.DB.prepare(
+      'INSERT INTO objects (sha256, size, mime, chunk_size, total_chunks, created_at) VALUES (?,?,?,?,?,?)'
+    ).bind(sha, size, mime, size, 1, now).run();
+    await env.DB.prepare(
+      'INSERT INTO chunks (sha256, idx, size, backend_id, tg_file_id, created_at) VALUES (?,?,?,?,?,?)'
+    ).bind(sha, 0, size, backendId, fileId, now).run();
+  }
+  const fexists = await env.DB.prepare('SELECT id FROM files WHERE sha256=? AND path=? LIMIT 1').bind(sha, '/').first();
+  if (!fexists) {
+    await env.DB.prepare(
+      'INSERT INTO files (id, name, path, sha256, size, mime, created_at) VALUES (?,?,?,?,?,?,?)'
+    ).bind(crypto.randomUUID(), name, '/', sha, size, mime, now).run();
+  }
+}
+
 // 按字节范围从后端拉取 [a, b]（含端点）
 async function backendRange(r, sha, idx, a, b, env) {
   const want = b - a + 1;
@@ -425,6 +481,35 @@ export default {
         }
         const token = await createSession(env);
         return json({ ok: true }, 200, { 'Set-Cookie': sessionCookieHeader(token, SESSION_TTL) });
+      }
+
+      // 一键设置 Telegram webhook（需登录）：主 Telegram 机器人的频道新文件自动导入到网站
+      if (path === '/api/telegram/setup-webhook' && method === 'POST') {
+        const sess = await getSession(request, env);
+        if (!sess) return json({ error: 'unauthorized' }, 401);
+        const primary = await pickPrimary(env);
+        if (!primary || primary.type !== 'telegram') return json({ error: 'no telegram primary backend' }, 400);
+        const { botToken } = await decJson(primary.auth_enc, env);
+        const secret = await tgWebhookSecret(env);
+        const hookUrl = new URL('/api/tg-hook', request.url).toString();
+        const r = await fetch(`${tgBase(env)}/bot${botToken}/setWebhook`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: hookUrl, secret_token: secret, allowed_updates: ['channel_post'] }),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!j.ok) return json({ error: 'setWebhook: ' + (j.description || ('HTTP ' + r.status)) }, 500);
+        return json({ ok: true, url: hookUrl });
+      }
+
+      // Telegram webhook：频道新文件自动导入（校验 secret）
+      if (path === '/api/tg-hook' && method === 'POST') {
+        const secret = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
+        const expect = await tgWebhookSecret(env).catch(() => '');
+        if (!expect || secret !== expect) return json({ error: 'forbidden' }, 403);
+        const update = await request.json().catch(() => ({}));
+        ctx.waitUntil(handleTgUpdate(update, env).catch(() => {}));
+        return json({ ok: true });
       }
 
       if (path === '/api/logout' && method === 'POST') {
