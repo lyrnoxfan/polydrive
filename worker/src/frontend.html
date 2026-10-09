@@ -520,7 +520,7 @@ async function delFile(id){
 }
 async function dlFileCore(f,prefix){
   const reps=f.replicas||[];
-  const total=reps.length?Math.max(...reps.map(r=>r.total)):Math.ceil(f.size/(32*1024*1024));
+  const total=reps.length?Math.max(...reps.map(r=>r.total)):Math.ceil(f.size/(16*1024*1024));
   const parts=[];
   for(let i=0;i<total;i++){
     setProg(i/total,prefix+'正在下载分片 '+(i+1)+'/'+total);

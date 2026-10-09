@@ -12,7 +12,7 @@
 
 const SESSION_COOKIE = '__Host-pdsession';
 const SESSION_TTL = 30 * 24 * 3600;
-const CHUNK_SIZE = 32 * 1024 * 1024; // 32MB
+const CHUNK_SIZE = 16 * 1024 * 1024; // 16MB (Telegram Bot API 下载限制 20MB)
 const LOGIN_WINDOW_S = 10;
 const LOGIN_MAX_ATTEMPTS = 10;
 
