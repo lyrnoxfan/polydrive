@@ -172,6 +172,7 @@ select{width:auto; padding:8px 10px; font-size:13px}
     <div class="toolbar">
       <button class="btn ghost sm" onclick="newFolder()">📁 新建文件夹</button>
       <button class="btn ghost sm" onclick="backupAll()">☁️ 备份全部</button>
+      <button class="btn ghost sm" onclick="checkDeleted()">🔍 检测失效文件</button>
       <button class="btn ghost sm" id="selbtn" onclick="toggleSelMode()">☑️ 多选</button>
       <span class="sp"></span>
       <select id="sortsel" onchange="setSort(this.value)">
@@ -285,6 +286,23 @@ async function delSelected(){
   }
   SEL.clear(); toggleSelMode(); await refreshFiles();
   toast(`批量删除完成：成功 ${done}，失败 ${fail}`);
+}
+async function checkDeleted(){
+  if(!confirm('通过协议号批量检查 Telegram 频道消息是否存在？失效文件会被列出来。'))return;
+  toast('检查中…');
+  try{
+    const j=await api('/api/files/check-deleted',{method:'POST'});
+    const miss=j.missing||[];
+    if(!miss.length){toast(`检查完成，共 ${j.checked} 个，无失效文件 ✅`);return;}
+    const names=miss.slice(0,10).map(m=>m.name).join('\n');
+    const more=miss.length>10?`\n…等共 ${miss.length} 个`:'';
+    if(confirm(`发现 ${miss.length} 个失效文件（频道已删除）：\n${names}${more}\n\n是否从网站删除这些记录？`)){
+      let done=0;
+      for(const m of miss){try{await api('/api/files/'+m.id,{method:'DELETE'});done++;}catch{}}
+      await refreshFiles();
+      toast(`已清理 ${done}/${miss.length} 个失效记录`);
+    }
+  }catch(e){toast('检查失败: '+e.message);}
 }
 
 /* ---------- 工具 ---------- */
