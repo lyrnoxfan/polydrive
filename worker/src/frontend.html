@@ -166,6 +166,7 @@ select{width:auto; padding:8px 10px; font-size:13px}
   <div class="seg">
     <button id="tab-files" class="on" onclick="showTab('files')">文件</button>
     <button id="tab-bes" onclick="showTab('bes')">存储后端</button>
+    <button id="tab-tasks" onclick="showTab('tasks')">备份任务</button>
   </div>
   <div id="pane-files">
     <div class="toolbar">
@@ -191,6 +192,13 @@ select{width:auto; padding:8px 10px; font-size:13px}
       <button class="btn ghost" onclick="openBeForm('telegram')">+ Telegram 机器人</button>
       <button class="btn ghost" onclick="openBeForm('webdav')">+ WebDAV</button>
     </div>
+  </div>
+  <div id="pane-tasks" class="hidden">
+    <div class="toolbar">
+      <button class="btn ghost sm" onclick="loadTasks()">🔄 刷新</button>
+      <button class="btn ghost sm" onclick="clearTasks()">🧹 清空已完成</button>
+    </div>
+    <div id="tasklist"></div>
   </div>
 </div>
 <button id="fab" class="fab hidden" onclick="pickFile()">+</button>
@@ -288,7 +296,7 @@ async function api(path,opt={}){
   return j;
 }
 function openModal(id){$(id).classList.add('show');}
-function closeModal(id){$(id).classList.remove('show');}
+function closeModal(id){$(id).classList.remove('show');if(id==='m-act'&&typeof bkTimer!=='undefined'){clearInterval(bkTimer);bkTimer=null;}}
 function promptBox(title,val,cb){
   $('prompt-title').textContent=title; $('prompt-input').value=val||'';
   $('prompt-ok').onclick=()=>{const v=$('prompt-input').value.trim(); if(!v)return; closeModal('m-prompt'); cb(v);};
@@ -348,9 +356,10 @@ async function doLogout(){try{await fetch('/api/logout',{method:'POST',credentia
 
 /* ---------- 文件浏览 ---------- */
 function showTab(t){
-  $('tab-files').classList.toggle('on',t==='files');$('tab-bes').classList.toggle('on',t==='bes');
-  $('pane-files').classList.toggle('hidden',t!=='files');$('pane-bes').classList.toggle('hidden',t!=='bes');
+  $('tab-files').classList.toggle('on',t==='files');$('tab-bes').classList.toggle('on',t==='bes');$('tab-tasks').classList.toggle('on',t==='tasks');
+  $('pane-files').classList.toggle('hidden',t!=='files');$('pane-bes').classList.toggle('hidden',t!=='bes');$('pane-tasks').classList.toggle('hidden',t!=='tasks');
   $('fab').classList.toggle('hidden',t!=='files');
+  if(t==='tasks')loadTasks();
 }
 function setSort(v){sortKey=v;localStorage.setItem('pd_sort',v);renderFiles();}
 function toggleView(){viewMode=viewMode==='list'?'grid':'list';localStorage.setItem('pd_view',viewMode);$('viewbtn').textContent=viewMode==='list'?'▦':'☰';renderFiles();}
@@ -466,10 +475,12 @@ function openActions(id){
     ${canPrev?`<button class="sheet-btn" onclick="closeModal('m-act');previewFile('${id}')">👁️ 在线预览</button>`:''}
     <button class="sheet-btn" onclick="closeModal('m-act');dlFile('${id}')">⬇️ 下载</button>
     <button class="sheet-btn" onclick="closeModal('m-act');copyLink('${id}')">🔗 复制直链</button>
-    <button class="sheet-btn" onclick="closeModal('m-act');backupOne('${id}')">☁️ 备份到所有仓库</button>
+    <button class="sheet-btn" onclick="backupOne('${id}')">☁️ 备份到所有仓库</button>
+    <div id="bk-status" class="pstat"></div>
     <button class="sheet-btn" onclick="closeModal('m-act');renameFile('${id}')">✏️ 重命名</button>
     <button class="sheet-btn danger" onclick="closeModal('m-act');delFile('${id}')">🗑️ 删除</button>`;
   openModal('m-act');
+  pollBackupStatus(f.sha256);
 }
 async function previewFile(id){
   const f=FILES.find(x=>x.id===id); if(!f)return;
@@ -496,14 +507,67 @@ async function copyLink(id){
     toast('直链已复制（永久有效）');
   }catch(e){toast('失败: '+e.message);}
 }
+let bkTimer=null;
+async function pollBackupStatus(sha){
+  const el=$('bk-status');
+  clearInterval(bkTimer); bkTimer=null;
+  if(!el||!sha)return;
+  const tick=async()=>{
+    const box=$('bk-status'); if(!box){clearInterval(bkTimer);return;}
+    try{
+      const j=await api('/api/backup/status?sha256='+encodeURIComponent(sha));
+      const b=j.job;
+      if(!b){box.textContent='';clearInterval(bkTimer);return;}
+      const icon=b.status==='done'?'✅':b.status==='failed'?'❌':'⏳';
+      const label=b.status==='done'?'备份完成':b.status==='failed'?'备份失败':b.status==='running'?'备份中':'已加入队列';
+      box.textContent=`${icon} ${label}${b.detail?'：'+b.detail:''}`;
+      if(b.status==='done'||b.status==='failed')clearInterval(bkTimer);
+    }catch(e){}
+  };
+  await tick();
+  bkTimer=setInterval(tick,5000);
+}
 async function backupOne(id){
+  const f=FILES.find(x=>x.id===id);
   try{const j=await api('/api/backup',{method:'POST',body:JSON.stringify({file_id:id})});toast(`已加入备份队列（${j.queued} 个分片）${j.repaired?`，发现 ${j.repaired} 个失效副本将重传`:''}`);}
   catch(e){toast('失败: '+e.message);}
+  if(f)pollBackupStatus(f.sha256);
 }
 async function backupAll(){
   if(!confirm('把全部文件备份到所有仓库？'))return;
   try{const j=await api('/api/backup',{method:'POST',body:JSON.stringify({all:true})});toast(`已加入备份队列（${j.queued} 个分片）${j.repaired?`，发现 ${j.repaired} 个失效副本将重传`:''}`);}
   catch(e){toast('失败: '+e.message);}
+}
+const TASK_LABEL={queued:'已加入队列',running:'进行中',done:'完成',failed:'失败',cancelled:'已取消'};
+async function loadTasks(){
+  const el=$('tasklist');el.innerHTML='<div class="pstat">加载中…</div>';
+  try{
+    const j=await api('/api/backup/status');
+    const tasks=j.jobs||[];
+    if(!tasks.length){el.innerHTML='<div class="pstat">暂无备份任务</div>';return;}
+    el.innerHTML=tasks.map(t=>{
+      const dt=new Date(t.updated_at).toLocaleString('zh-CN',{hour12:false});
+      const canCancel=(t.status==='queued'||t.status==='running');
+      const stColor=t.status==='done'?'ok':(t.status==='failed'?'bad':'');
+      return `<div class="glass be"><div class="row1">`+
+        `<span class="dot ${stColor}"></span><span class="nm">${esc(t.name||t.sha256.slice(0,12))}</span>`+
+        `<span class="badge">${TASK_LABEL[t.status]||t.status}</span></div>`+
+        `<div class="sub">${esc(t.detail||'')} · ${dt}</div>`+
+        (canCancel?`<div class="acts"><button class="btn danger sm" onclick="cancelTask('${t.sha256}')">✖ 取消</button></div>`:'')+
+        `</div>`;
+    }).join('');
+  }catch(e){el.innerHTML='<div class="pstat">加载失败: '+esc(e.message)+'</div>';}
+}
+async function cancelTask(sha){
+  if(!confirm('取消这个备份任务？'))return;
+  try{await api('/api/backup/cancel',{method:'POST',body:JSON.stringify({sha256:sha})});toast('已取消');}
+  catch(e){toast('失败: '+e.message);}
+  loadTasks();
+}
+async function clearTasks(){
+  try{await api('/api/backup/tasks/clear',{method:'POST'});toast('已清空');}
+  catch(e){toast('失败: '+e.message);}
+  loadTasks();
 }
 function renameFile(id){
   const f=FILES.find(x=>x.id===id); if(!f)return;
