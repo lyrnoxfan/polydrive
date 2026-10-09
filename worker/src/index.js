@@ -151,10 +151,28 @@ async function tgWebhookSecret(env) {
   return b64encodeBytes(new Uint8Array(sig)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+// MTProto 流媒体签名 (HMAC-SHA256, 与 ccs-us streamer.py 的 sign() 一致)
+async function tgStreamKey(env) {
+  const hex = (env.TGSTREAM_SECRET || '').trim();
+  if (!/^[0-9a-fA-F]{64}$/.test(hex)) throw new Error('TGSTREAM_SECRET 未配置');
+  const bytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return crypto.subtle.importKey('raw', bytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+}
+
+async function tgStreamUrl(chatId, msgId, env, ttlSec = 7 * 86400, dl = false) {
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const key = await tgStreamKey(env);
+  const msg = `${chatId}.${msgId}.${exp}`;
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(msg));
+  const hex = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `https://tgstream.lyrnox.com/s?chat=${encodeURIComponent(chatId)}&msg=${msgId}&exp=${exp}&sig=${hex}${dl ? '&dl=1' : ''}`;
+}
+
 // 处理 Telegram webhook 更新：频道新文件自动导入（不保留转发来源信息）
 async function handleTgUpdate(update, env) {
   const post = update.channel_post;
-  if (!post || !post.document) return;
+  if (!post || (!post.document && !post.video)) return;
   const chatId = String(post.chat.id);
   // 只处理已配置的 Telegram 存储频道
   const backends = await env.DB.prepare(
@@ -168,17 +186,31 @@ async function handleTgUpdate(update, env) {
     } catch {}
   }
   if (!backendId) return;
-  await importTgDocument(post.document, backendId, env);
+  const kind = post.document ? 'document' : 'video';
+  const media = post.document || post.video;
+  await importTgDocument(media, backendId, env, post.message_id, kind, post.caption);
 }
 
-// 导入 Telegram 频道的 document：直接引用 file_id，不重新上传；
+// 转发导入的文件名：优先原文件名，其次消息 caption，最后按类型生成
+function tgImportName(media, kind, messageId, caption) {
+  const raw = String(media.file_name || '').trim();
+  if (raw) return raw.slice(0, 200);
+  const cap = String(caption || '').trim().split('\n')[0].slice(0, 200).replace(/[\r\n\/\\]/g, '_');
+  if (cap) return cap;
+  const extMap = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov', 'video/x-matroska': 'mkv', 'video/x-msvideo': 'avi' };
+  const ext = extMap[String(media.mime_type || '').toLowerCase()] || (kind === 'video' ? 'mp4' : 'bin');
+  return `${kind}_${messageId || Date.now()}.${ext}`;
+}
+
+// 导入 Telegram 频道的 document/video：直接引用 file_id，不重新上传；
 // 用 file_unique_id 生成标识，不下载也能入库（不保留转发来源）
-async function importTgDocument(doc, backendId, env) {
+// 同时记录频道 message_id，供 MTProto 流媒体按 Range 拉取
+async function importTgDocument(doc, backendId, env, messageId, kind, caption) {
   const fileId = doc.file_id, uniq = doc.file_unique_id;
   if (!fileId || !uniq) return;
   const sha = 'tgimport:' + uniq;
   const now = Date.now();
-  const name = String(doc.file_name || 'unnamed').slice(0, 200);
+  const name = tgImportName(doc, kind || 'document', messageId, caption);
   const size = doc.file_size || 0;
   const mime = doc.mime_type || '';
   const exists = await env.DB.prepare('SELECT sha256 FROM objects WHERE sha256=?').bind(sha).first();
@@ -187,8 +219,13 @@ async function importTgDocument(doc, backendId, env) {
       'INSERT INTO objects (sha256, size, mime, chunk_size, total_chunks, created_at) VALUES (?,?,?,?,?,?)'
     ).bind(sha, size, mime, size, 1, now).run();
     await env.DB.prepare(
-      'INSERT INTO chunks (sha256, idx, size, backend_id, tg_file_id, created_at) VALUES (?,?,?,?,?,?)'
-    ).bind(sha, 0, size, backendId, fileId, now).run();
+      'INSERT INTO chunks (sha256, idx, size, backend_id, tg_file_id, tg_message_id, created_at) VALUES (?,?,?,?,?,?,?)'
+    ).bind(sha, 0, size, backendId, fileId, messageId || null, now).run();
+  } else if (messageId) {
+    // 补上之前缺失的 message_id（老数据升级）
+    await env.DB.prepare(
+      'UPDATE chunks SET tg_message_id=? WHERE sha256=? AND tg_message_id IS NULL'
+    ).bind(messageId, sha).run();
   }
   const fexists = await env.DB.prepare('SELECT id FROM files WHERE sha256=? AND path=? LIMIT 1').bind(sha, '/').first();
   if (!fexists) {
@@ -199,7 +236,7 @@ async function importTgDocument(doc, backendId, env) {
 }
 
 // 按字节范围从后端拉取 [a, b]（含端点）
-async function backendRange(r, sha, idx, a, b, env) {
+async function backendRange(r, sha, idx, a, b, env, name, total) {
   const want = b - a + 1;
   if (r.btype === 'telegram') {
     // Telegram file 接口支持 Range，直接拉需要的字节
@@ -216,11 +253,7 @@ async function backendRange(r, sha, idx, a, b, env) {
     throw new Error('tg file download: HTTP ' + resp.status);
   }
   // WebDAV：imgbed 的 Range 实现不可靠（416/空包），直接整块拉取再切（和原来一致）
-  const { username, password } = await decJson(r.bauth, env);
-  const url = r.burl.replace(/\/+$/, '') + '/' + chunkKey(sha, idx).replace(/^\/+/, '');
-  const headers = new Headers();
-  headers.set('Authorization', 'Basic ' + b64encodeBytes(new TextEncoder().encode(username + ':' + password)));
-  const resp = await fetch(url, { headers, redirect: 'follow' });
+  const resp = await davGetChunk({ url: r.burl, auth_enc: r.bauth }, sha, idx, name || sha.slice(0, 12), total || 1, env);
   if (!resp.ok || !resp.body) throw new Error('webdav HTTP ' + resp.status);
   const full = new Uint8Array(await resp.arrayBuffer());
   if (full.byteLength <= b) throw new Error('webdav short read');
@@ -229,13 +262,13 @@ async function backendRange(r, sha, idx, a, b, env) {
 
 // 分片 Range 字节（含边缘缓存；内容按 sha 寻址不可变，可放心缓存）
 // cacheTag 区分后端，避免不同后端缓存串扰
-async function chunkRangeCached(cacheTag, sha, idx, a, b, r, env) {
+async function chunkRangeCached(cacheTag, sha, idx, a, b, r, env, name, total) {
   const cacheKey = new Request(`https://pd-cache.internal/cr/${cacheTag}/${sha}/${idx}/${a}-${b}`);
   try {
     const hit = await caches.default.match(cacheKey);
     if (hit) return new Uint8Array(await hit.arrayBuffer());
   } catch {}
-  const buf = await backendRange(r, sha, idx, a, b, env);
+  const buf = await backendRange(r, sha, idx, a, b, env, name, total);
   if (buf.byteLength <= 2 * 1024 * 1024) {
     try {
       await caches.default.put(cacheKey, new Response(buf, {
@@ -293,7 +326,7 @@ async function serveFile(f, obj, request, env) {
           let lastErr = '', buf = null;
           for (const r of list) {
             try {
-              buf = await chunkRangeCached(r.bid, f.sha256, i, a, b, r, env);
+              buf = await chunkRangeCached(r.bid, f.sha256, i, a, b, r, env, f.name, total);
               break;
             } catch (e) { lastErr = e.message; }
           }
@@ -453,7 +486,28 @@ async function davFetch(be, key, opts, env) {
   return fetch(url, { ...opts, headers, redirect: 'follow' });
 }
 
-const chunkKey = (sha, idx) => `${sha}/chunk_${String(idx).padStart(5, '0')}.bin`;
+const chunkKey = (sha, idx) => `${sha}/chunk_${String(idx).padStart(5, '0')}.bin`; // 旧 key, 仅回退读取历史数据
+// WebDAV 新 key: 原文件名(单分片) / 原文件名.pNNNNN.扩展名(多分片), 与 Telegram 端命名一致
+const webdavKey = (sha, idx, name, total) => `${sha}/${encodeURIComponent(tgFilename(name, idx, total))}`;
+// WebDAV 分片读取: 新 key 优先, 404 回退旧 key(历史 .bin 数据)
+async function davGetChunk(be, sha, idx, name, total, env) {
+  const r1 = await davFetch(be, webdavKey(sha, idx, name, total), { method: 'GET' }, env);
+  if (r1.status !== 404) return r1;
+  await r1.arrayBuffer().catch(() => {});
+  return davFetch(be, chunkKey(sha, idx), { method: 'GET' }, env);
+}
+// 检查 WebDAV 上分片是否真实存在(只看状态码, 不下载内容; 新 key / 旧 key 都试)
+async function davChunkExists(be, sha, idx, name, total, env) {
+  for (const k of [webdavKey(sha, idx, name, total), chunkKey(sha, idx)]) {
+    try {
+      const r = await davFetch(be, k, { method: 'GET' }, env);
+      try { if (r.body) await r.body.cancel(); } catch {}
+      if (r.ok) return true;
+      if (r.status !== 404) return true; // 非 404 错误码无法判断, 按存在处理避免误删
+    } catch { /* 网络错误, 试下一个 key */ }
+  }
+  return false;
+}
 
 /* ---------------- 路由 ---------------- */
 
@@ -532,6 +586,21 @@ export default {
         if (!f) return json({ error: 'not found' }, 404);
         const obj = await env.DB.prepare('SELECT * FROM objects WHERE sha256=?').bind(f.sha256).first();
         if (!obj) return json({ error: 'not found' }, 404);
+        // 频道导入的大文件：经 MTProto 流媒体 302（支持 Range/拖动，不走 Bot API 20MB 限制）
+        if (f.sha256.startsWith('tgimport:')) {
+          const chunk = await env.DB.prepare(
+            `SELECT c.tg_message_id, b.auth_enc FROM chunks c JOIN backends b ON c.backend_id=b.id
+             WHERE c.sha256=? AND c.idx=0 LIMIT 1`
+          ).bind(f.sha256).first();
+          const msgId = chunk && chunk.tg_message_id;
+          if (msgId) {
+            try {
+              const { chatId } = await decJson(chunk.auth_enc, env);
+              const dl = url.searchParams.get('dl') === '1';
+              return Response.redirect(await tgStreamUrl(chatId, msgId, env, 7 * 86400, dl), 302);
+            } catch (e) { /* 降级走原逻辑 */ }
+          }
+        }
         return serveFile(f, obj, request, env);
       }
 
@@ -577,6 +646,29 @@ export default {
           list.push({ ...rest, replicas });
         }
         return json({ files: list, folders: [...fset].sort(), path: dir });
+      }
+
+      /* --- 视频列表 (短视频 feed 用: 全库视频, 带签名直链) --- */
+      if (path === '/api/videos' && method === 'GET') {
+        const rows = await env.DB.prepare(
+          `SELECT id, name, path, size, mime, created_at FROM files
+           WHERE mime LIKE 'video/%'
+              OR lower(name) LIKE '%.mp4' OR lower(name) LIKE '%.mkv'
+              OR lower(name) LIKE '%.webm' OR lower(name) LIKE '%.mov'
+              OR lower(name) LIKE '%.m4v' OR lower(name) LIKE '%.3gp'
+              OR lower(name) LIKE '%.avi' OR lower(name) LIKE '%.ts'
+           ORDER BY created_at DESC`
+        ).all();
+        const list = [];
+        for (const f of rows.results || []) {
+          const sig = await fileSig(f.id, env);
+          list.push({
+            id: f.id, name: f.name, path: f.path, size: f.size,
+            mime: f.mime, created_at: f.created_at,
+            url: `${url.origin}/api/raw/${f.id}?sig=${sig}`,
+          });
+        }
+        return json(list);
       }
 
       /* --- 上传初始化 --- */
@@ -640,7 +732,7 @@ export default {
             const r = await tgSendChunk(primary, buf, filename, env);
             fileId = r.fileId; messageId = r.messageId;
           } else {
-            const r = await davFetch(primary, chunkKey(pend.sha256, idx), {
+            const r = await davFetch(primary, webdavKey(pend.sha256, idx, pend.name, pend.total_chunks), {
               method: 'PUT', body: buf,
               headers: { 'Content-Type': 'application/octet-stream' },
             }, env);
@@ -691,21 +783,54 @@ export default {
         let body;
         try { body = await request.json(); } catch { return json({ error: 'bad request' }, 400); }
         let rows;
+        let fileSha = null;
         if (body.all) {
           rows = await env.DB.prepare('SELECT DISTINCT sha256, idx FROM chunks').all();
         } else if (body.file_id) {
           const f = await env.DB.prepare('SELECT sha256 FROM files WHERE id=?').bind(body.file_id).first();
           if (!f) return json({ error: 'not found' }, 404);
+          fileSha = f.sha256;
           rows = await env.DB.prepare('SELECT DISTINCT sha256, idx FROM chunks WHERE sha256=?').bind(f.sha256).all();
         } else {
           return json({ error: 'file_id or all required' }, 400);
         }
+        const list = rows.results || [];
+        // 校验: D1 有记录但对方仓库实际没有的分片, 删记录让 consumer 重传
+        // (否则备份会直接跳过, 永远补不上)
+        let repaired = 0;
+        const metaCache = new Map();
+        const getMeta = async (sha) => {
+          if (!metaCache.has(sha)) {
+            const m = await env.DB.prepare(
+              'SELECT f.name, o.total_chunks FROM files f LEFT JOIN objects o ON f.sha256=o.sha256 WHERE f.sha256=? LIMIT 1'
+            ).bind(sha).first();
+            metaCache.set(sha, { name: m ? m.name : sha.slice(0, 12), total: m && m.total_chunks ? m.total_chunks : 1 });
+          }
+          return metaCache.get(sha);
+        };
+        for (const c of list) {
+          const have = await env.DB.prepare(
+            'SELECT c.backend_id, b.type FROM chunks c JOIN backends b ON c.backend_id=b.id WHERE c.sha256=? AND c.idx=? AND b.enabled=1'
+          ).bind(c.sha256, c.idx).all();
+          const meta = await getMeta(c.sha256);
+          for (const h of have.results || []) {
+            if (h.type !== 'webdav') continue; // Telegram 暂做信任
+            const be = await env.DB.prepare('SELECT * FROM backends WHERE id=?').bind(h.backend_id).first();
+            if (!be) continue;
+            const ok = await davChunkExists(be, c.sha256, c.idx, meta.name, meta.total, env);
+            if (!ok) {
+              await env.DB.prepare('DELETE FROM chunks WHERE sha256=? AND idx=? AND backend_id=?')
+                .bind(c.sha256, c.idx, h.backend_id).run();
+              repaired++;
+            }
+          }
+        }
         let n = 0;
-        for (const c of rows.results || []) {
+        for (const c of list) {
           try { await env.REPLICATE.send({ sha256: c.sha256, idx: c.idx }); n++; }
           catch { break; }
         }
-        return json({ ok: true, queued: n });
+        return json({ ok: true, queued: n, repaired });
       }
 
       /* --- 文件重命名 --- */
@@ -744,10 +869,26 @@ export default {
         ).bind(from, to, to, from.length + 1, from, escLike(from) + '/%').run();
         return json({ ok: true });
       }
-      const dlMatch = path.match(/^\/api\/chunks\/([0-9a-fA-F]{64})\/(\d+)$/);
+      const dlMatch = path.match(/^\/api\/chunks\/([^\/]+)\/(\d+)$/);
       if (dlMatch && method === 'GET') {
         const sha = dlMatch[1].toLowerCase();
         const idx = parseInt(dlMatch[2], 10);
+        // 频道导入文件：单分片，直接 302 到 MTProto 流服务（fetch 会跟随跳转拿字节）
+        if (sha.startsWith('tgimport:')) {
+          const chunk = await env.DB.prepare(
+            `SELECT c.tg_message_id, b.auth_enc FROM chunks c JOIN backends b ON c.backend_id=b.id
+             WHERE c.sha256=? AND c.idx=? LIMIT 1`
+          ).bind(dlMatch[1], idx).first();
+          const msgId = chunk && chunk.tg_message_id;
+          if (msgId) {
+            try {
+              const { chatId } = await decJson(chunk.auth_enc, env);
+              return Response.redirect(await tgStreamUrl(chatId, msgId, env), 302);
+            } catch {}
+          }
+          return json({ error: 'chunk not found' }, 404);
+        }
+        if (!/^[0-9a-f]{64}$/.test(sha)) return json({ error: 'bad sha' }, 400);
         const rows = await env.DB.prepare(
           `SELECT c.*, b.type, b.healthy, b.enabled, b.priority FROM chunks c JOIN backends b ON c.backend_id=b.id
            WHERE c.sha256=? AND c.idx=? AND b.enabled=1 ORDER BY b.healthy DESC, b.priority DESC`
@@ -755,6 +896,11 @@ export default {
         const cands = rows.results || [];
         if (!cands.length) return json({ error: 'chunk not found' }, 404);
         let lastErr = '';
+        const meta = await env.DB.prepare(
+          'SELECT f.name, o.total_chunks FROM files f LEFT JOIN objects o ON f.sha256=o.sha256 WHERE f.sha256=? LIMIT 1'
+        ).bind(sha).first();
+        const dname = meta ? meta.name : sha.slice(0, 12);
+        const dtotal = meta && meta.total_chunks ? meta.total_chunks : 1;
         for (const c of cands) {
           try {
             const be = await env.DB.prepare('SELECT * FROM backends WHERE id=?').bind(c.backend_id).first();
@@ -767,7 +913,7 @@ export default {
               h.set('Cache-Control', 'private, max-age=3600');
               return new Response(r.body, { status: 200, headers: h });
             } else {
-              const r = await davFetch(be, chunkKey(sha, idx), { method: 'GET' }, env);
+              const r = await davGetChunk(be, sha, idx, dname, dtotal, env);
               if (!r.ok || !r.body) { lastErr = 'webdav HTTP ' + r.status; await r.arrayBuffer().catch(() => {}); continue; }
               const h = new Headers();
               h.set('Content-Type', 'application/octet-stream');
@@ -793,6 +939,8 @@ export default {
           const rows = await env.DB.prepare(
             'SELECT c.*, b.type, b.url FROM chunks c JOIN backends b ON c.backend_id=b.id WHERE c.sha256=?'
           ).bind(file.sha256).all();
+          const ob = await env.DB.prepare('SELECT total_chunks FROM objects WHERE sha256=?').bind(file.sha256).first();
+          const dtotal = ob && ob.total_chunks ? ob.total_chunks : 1;
           for (const c of rows.results || []) {
             try {
               const be = await env.DB.prepare('SELECT * FROM backends WHERE id=?').bind(c.backend_id).first();
@@ -800,8 +948,13 @@ export default {
                 const { botToken, chatId } = await decJson(be.auth_enc, env);
                 await tgCall(botToken, 'deleteMessage', { chat_id: chatId, message_id: c.tg_message_id }, env);
               } else if (be.type === 'webdav') {
-                const r = await davFetch(be, chunkKey(file.sha256, c.idx), { method: 'DELETE' }, env);
-                await r.arrayBuffer().catch(() => {});
+                // 新 key + 旧 key 都删（不知道当初按哪种 scheme 写的）
+                for (const k of [webdavKey(file.sha256, c.idx, file.name, dtotal), chunkKey(file.sha256, c.idx)]) {
+                  try {
+                    const r = await davFetch(be, k, { method: 'DELETE' }, env);
+                    await r.arrayBuffer().catch(() => {});
+                  } catch {}
+                }
               }
             } catch (e) { errs.push(c.backend_id.slice(0, 8) + ': ' + e.message); }
           }
@@ -913,38 +1066,62 @@ export default {
 
         // 找一个健康源下载
         const src = await env.DB.prepare(
-          `SELECT c.* FROM chunks c JOIN backends b ON c.backend_id=b.id
+          `SELECT c.*, b.auth_enc AS src_auth_enc FROM chunks c JOIN backends b ON c.backend_id=b.id
            WHERE c.sha256=? AND c.idx=? AND b.enabled=1 AND b.healthy=1 LIMIT 1`
         ).bind(sha256, idx).first();
         if (!src) throw new Error('no healthy source for chunk');
         const srcBe = await env.DB.prepare('SELECT * FROM backends WHERE id=?').bind(src.backend_id).first();
-        let buf;
-        if (srcBe.type === 'telegram') {
+        // 原文件名(供 WebDAV 新 key 与 Telegram 文件名使用)
+        const fr = await env.DB.prepare('SELECT name FROM files WHERE sha256=? LIMIT 1').bind(sha256).first();
+        const oro = await env.DB.prepare('SELECT total_chunks FROM objects WHERE sha256=?').bind(sha256).first();
+        const dname = fr ? fr.name : sha256.slice(0, 12);
+        const dtotal = oro && oro.total_chunks ? oro.total_chunks : 1;
+        // 大文件/TG直存: 经 MTProto 流服务拉取, Worker 内流式转发不进内存
+        // (Bot API 下载上限 20MB, 且 128MB 内存放不下大文件)
+        const useStream = srcBe.type === 'telegram' && (sha256.startsWith('tgimport:') || (src.size || 0) > 20 * 1024 * 1024);
+        const streamTargets = missing.filter((b) => b.type !== 'telegram');
+        if (useStream && !streamTargets.length) { msg.ack(); continue; } // 大文件没有可流式写入的目标, 跳过
+        let buf = null;
+        let streamBody = null;
+        if (useStream) {
+          if (!src.tg_message_id) throw new Error('no tg message id for stream source');
+          const { chatId } = await decJson(src.src_auth_enc, env);
+          const sr = await fetch(await tgStreamUrl(chatId, src.tg_message_id, env));
+          if (!sr.ok || !sr.body) throw new Error('tgstream HTTP ' + sr.status);
+          streamBody = sr.body;
+        } else if (srcBe.type === 'telegram') {
           const dl = await tgDownloadStream(srcBe, src.tg_file_id, env);
           buf = new Uint8Array(await dl.arrayBuffer());
         } else {
-          const r = await davFetch(srcBe, chunkKey(sha256, idx), { method: 'GET' }, env);
+          const r = await davGetChunk(srcBe, sha256, idx, dname, dtotal, env);
           if (!r.ok || !r.body) throw new Error('webdav source HTTP ' + r.status);
           buf = new Uint8Array(await r.arrayBuffer());
         }
 
-        const filename = await (async () => {
-          const fr = await env.DB.prepare('SELECT name FROM files WHERE sha256=? LIMIT 1').bind(sha256).first();
-          const or = await env.DB.prepare('SELECT total_chunks FROM objects WHERE sha256=?').bind(sha256).first();
-          return tgFilename(fr ? fr.name : sha256.slice(0, 12), idx, or ? or.total_chunks : 1);
-        })();
+        const filename = tgFilename(dname, idx, dtotal);
         const now = Date.now();
         let failed = false;
         for (const t of missing) {
           try {
             let fileId = null, messageId = null;
             if (t.type === 'telegram') {
+              if (streamBody) continue; // 大文件不走 Bot API 上传(50MB 上限), 跳过该目标
               const r = await tgSendChunk(t, buf, filename, env);
               fileId = r.fileId; messageId = r.messageId;
             } else {
-              const r = await davFetch(t, chunkKey(sha256, idx), {
-                method: 'PUT', body: buf,
-                headers: { 'Content-Type': 'application/octet-stream' },
+              let body = buf;
+              const hdrs = { 'Content-Type': 'application/octet-stream' };
+              let duplex;
+              if (streamBody) {
+                // 流式转发: 每个目标分一条分支, 带 Content-Length 避免 chunked 被拒
+                const [b1, b2] = streamBody.tee();
+                streamBody = b2;
+                body = b1;
+                hdrs['Content-Length'] = String(src.size || 0);
+                duplex = 'half';
+              }
+              const r = await davFetch(t, webdavKey(sha256, idx, dname, dtotal), {
+                method: 'PUT', body, headers: hdrs, ...(duplex ? { duplex } : {}),
               }, env);
               await r.arrayBuffer().catch(() => {});
               if (!(r.status === 200 || r.status === 201 || r.status === 204)) {
@@ -953,7 +1130,7 @@ export default {
             }
             await env.DB.prepare(
               'INSERT INTO chunks (sha256, idx, size, backend_id, tg_file_id, tg_message_id, created_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(sha256, idx, backend_id) DO NOTHING'
-            ).bind(sha256, idx, buf.byteLength, t.id, fileId, messageId, now).run();
+            ).bind(sha256, idx, src.size || (buf ? buf.byteLength : 0), t.id, fileId, messageId, now).run();
           } catch (e) { failed = true; }
         }
         if (failed) msg.retry(); else msg.ack();

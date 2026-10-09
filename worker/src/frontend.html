@@ -497,12 +497,12 @@ async function copyLink(id){
   }catch(e){toast('失败: '+e.message);}
 }
 async function backupOne(id){
-  try{const j=await api('/api/backup',{method:'POST',body:JSON.stringify({file_id:id})});toast(`已加入备份队列（${j.queued} 个分片）`);}
+  try{const j=await api('/api/backup',{method:'POST',body:JSON.stringify({file_id:id})});toast(`已加入备份队列（${j.queued} 个分片）${j.repaired?`，发现 ${j.repaired} 个失效副本将重传`:''}`);}
   catch(e){toast('失败: '+e.message);}
 }
 async function backupAll(){
   if(!confirm('把全部文件备份到所有仓库？'))return;
-  try{const j=await api('/api/backup',{method:'POST',body:JSON.stringify({all:true})});toast(`已加入备份队列（${j.queued} 个分片）`);}
+  try{const j=await api('/api/backup',{method:'POST',body:JSON.stringify({all:true})});toast(`已加入备份队列（${j.queued} 个分片）${j.repaired?`，发现 ${j.repaired} 个失效副本将重传`:''}`);}
   catch(e){toast('失败: '+e.message);}
 }
 function renameFile(id){
@@ -536,6 +536,17 @@ async function dlFileCore(f,prefix){
 }
 async function dlFile(id){
   const f=FILES.find(x=>x.id===id); if(!f)return;
+  // TG 转发直存文件：单文件，直接导航到直链下载（经 302 到流服务，不走分片拼接）
+  if((f.sha256||'').startsWith('tgimport:')){
+    try{
+      const j=await api('/api/files/'+id+'/link',{method:'POST'});
+      const u=j.url+(j.url.includes('?')?'&':'?')+'dl=1';
+      const a=document.createElement('a'); a.href=u; a.download=f.name||'download';
+      document.body.appendChild(a); a.click(); setTimeout(()=>a.remove(),4000);
+      toast('已开始下载');
+    }catch(e){toast('下载失败: '+e.message);}
+    return;
+  }
   $('prog-title').textContent='下载 '+f.name; setProg(0,'准备…'); $('prog-close').style.display='none'; openModal('m-prog');
   try{
     await dlFileCore(f,'');
