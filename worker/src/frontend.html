@@ -264,14 +264,27 @@ function toggleSelMode(){selMode=!selMode; SEL.clear();
 function toggleSel(id){SEL.has(id)?SEL.delete(id):SEL.add(id); renderSelBar();
   const c=$('sel-'+id);
   if(c){c.checked=SEL.has(id); const row=c.closest('.file,.gcard'); if(row)row.classList.toggle('sel',SEL.has(id));}}
-function selectAllFiles(){FILES.forEach(f=>SEL.add(f.id)); renderFiles();}
+function selectAllFiles(){FILES.forEach(f=>SEL.add(f.id)); renderFiles(); renderSelBar();}
 function renderSelBar(){
   let bar=$('selbar');
   if(!selMode){if(bar)bar.remove();return;}
   if(!bar){bar=document.createElement('div'); bar.id='selbar'; bar.className='selbar glass'; document.body.appendChild(bar);}
   bar.innerHTML=`<button class="btn ghost sm" onclick="selectAllFiles()">全选</button>
     <button class="btn sm" onclick="dlSelected()" ${SEL.size?'':'disabled style="opacity:.5"'}>⬇️ 下载选中(${SEL.size})</button>
+    <button class="btn danger sm" onclick="delSelected()" ${SEL.size?'':'disabled style="opacity:.5"'}>🗑️ 删除选中(${SEL.size})</button>
     <button class="btn ghost sm" onclick="toggleSelMode()">取消</button>`;
+}
+async function delSelected(){
+  const targets=FILES.filter(f=>SEL.has(f.id));
+  if(!targets.length){toast('请先选择文件');return;}
+  if(!confirm(`删除选中的 ${targets.length} 个文件？各存储后端上的分片也会一起删。`))return;
+  let done=0, fail=0;
+  for(const f of targets){
+    try{await api('/api/files/'+f.id,{method:'DELETE'});done++;}
+    catch(e){fail++;console.warn('delete failed',f.name,e.message);}
+  }
+  SEL.clear(); toggleSelMode(); await refreshFiles();
+  toast(`批量删除完成：成功 ${done}，失败 ${fail}`);
 }
 
 /* ---------- 工具 ---------- */
