@@ -213,11 +213,18 @@ async function importTgDocument(doc, backendId, env, messageId, kind, caption) {
   const name = tgImportName(doc, kind || 'document', messageId, caption);
   const size = doc.file_size || 0;
   const mime = doc.mime_type || '';
-  const exists = await env.DB.prepare('SELECT sha256 FROM objects WHERE sha256=?').bind(sha).first();
-  if (!exists) {
+  // 确保 object 存在
+  const objExists = await env.DB.prepare('SELECT sha256 FROM objects WHERE sha256=?').bind(sha).first();
+  if (!objExists) {
     await env.DB.prepare(
       'INSERT INTO objects (sha256, size, mime, chunk_size, total_chunks, created_at) VALUES (?,?,?,?,?,?)'
     ).bind(sha, size, mime, size, 1, now).run();
+  }
+  // 确保 chunk 存在（修复：之前只查 objects，chunk 丢失后不再重建）
+  const chunkExists = await env.DB.prepare(
+    'SELECT 1 FROM chunks WHERE sha256=? AND backend_id=? LIMIT 1'
+  ).bind(sha, backendId).first();
+  if (!chunkExists) {
     await env.DB.prepare(
       'INSERT INTO chunks (sha256, idx, size, backend_id, tg_file_id, tg_message_id, created_at) VALUES (?,?,?,?,?,?,?)'
     ).bind(sha, 0, size, backendId, fileId, messageId || null, now).run();
