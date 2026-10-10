@@ -565,17 +565,15 @@ async function backupOne(id){
   if(f)pollBackupStatus(f.sha256);
 }
 async function backupAll(){
-  if(!confirm('把全部文件备份到所有仓库？'))return;
+  if(!confirm('把全部文件备份到所有仓库？（走 ccs 直连，不耗 Queue 额度）'))return;
   try{
-    let offset=0, total=0, queued=0, repaired=0, rounds=0;
-    while(true){
-      const j=await api('/api/backup',{method:'POST',body:JSON.stringify({all:true,offset,limit:20})});
-      queued+=j.queued||0; repaired+=j.repaired||0; total=j.total||0; offset=j.offset||offset;
-      rounds++;
-      if(!j.queued || offset>=total || rounds>100)break;
-      toast(`备份排队中… ${offset}/${total}`);
+    toast('正在提交 ccs 批量备份…');
+    const j=await api('/api/backup',{method:'POST',body:JSON.stringify({all:true})});
+    if(j.ccs){
+      toast(`已提交 ccs 批量备份（${j.queued} 个文件），后台运行中…`);
+    }else{
+      toast(`已加入备份队列（${j.queued} 个分片）`);
     }
-    toast(`已加入备份队列（${queued} 个分片）${repaired?`，发现 ${repaired} 个失效副本将重传`:''}`);
   }
   catch(e){toast('失败: '+e.message);}
 }
