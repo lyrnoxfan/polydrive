@@ -259,7 +259,33 @@ async function backendRange(r, sha, idx, a, b, env, davName, name, total) {
     }
     throw new Error('tg file download: HTTP ' + resp.status);
   }
-  // WebDAV：imgbed 的 Range 实现不可靠（416/空包），直接整块拉取再切（和原来一致）
+  // WebDAV：sg 的 wsgidav 支持 Range，直接按需拉（imgbed 的 Range 不可靠，走整块）
+  const isSg = (r.burl || '').includes('sg-dav.lyrnox.com');
+  if (isSg) {
+    const { username, password } = await decJson(r.bauth, env);
+    // davName 已是完整路径（导入文件），直接拼接
+    let key;
+    if (davName && davName.includes('/')) {
+      key = davName.split('/').map(encodeURIComponent).join('/');
+    } else {
+      // 回退到旧逻辑
+      const keys = allWebdavKeys(davName, sha, idx, total, name);
+      key = keys[0];
+    }
+    const url = r.burl.replace(/\/+$/, '') + '/' + key.replace(/^\/+/, '');
+    const headers = new Headers();
+    headers.set('Authorization', 'Basic ' + b64encodeBytes(new TextEncoder().encode(username + ':' + password)));
+    headers.set('Range', `bytes=${a}-${b}`);
+    const resp = await fetch(url, { headers });
+    if (resp.status === 206 || resp.ok) {
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      // 206 返回的正好是请求范围，直接返回；200 返回全文件，需要切
+      if (resp.status === 206) return buf;
+      if (buf.byteLength > b) return buf.slice(a, b + 1);
+      return buf;
+    }
+    throw new Error('sg webdav HTTP ' + resp.status);
+  }
   const resp = await davGetChunk({ url: r.burl, auth_enc: r.bauth }, davName, sha, idx, total || 1, name || sha.slice(0, 12), env);
   if (!resp.ok || !resp.body) throw new Error('webdav HTTP ' + resp.status);
   const full = new Uint8Array(await resp.arrayBuffer());
