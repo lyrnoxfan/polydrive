@@ -289,6 +289,18 @@ async function chunkRangeCached(cacheTag, sha, idx, a, b, r, env, davName, name,
 // 整文件流式输出 (支持 Range, 用于预览/直链)
 async function serveFile(f, obj, request, env) {
   const size = obj.size, chunkSize = obj.chunk_size, total = obj.total_chunks;
+  // 如果是走 ccs 中转的 WebDAV（Worker 直连不上），302 到 streamer 代理
+  // 先查一个分片的后端
+  const firstChunk = await env.DB.prepare(
+    `SELECT b.url, b.auth_enc FROM chunks c JOIN backends b ON c.backend_id=b.id
+     WHERE c.sha256=? AND b.enabled=1 LIMIT 1`
+  ).bind(f.sha256).first();
+  if (firstChunk && firstChunk.url && (firstChunk.url.includes('35.72.248.170') || firstChunk.url.includes('100.69.111.89'))) {
+    const { username, password } = await decJson(firstChunk.auth_enc, env);
+    const davUrl = firstChunk.url.replace(/\/+$/, '') + '/' + (f.dav_name || f.name).split('/').map(encodeURIComponent).join('/');
+    const proxyUrl = `https://tgstream.lyrnox.com/dav?url=${encodeURIComponent(davUrl)}&user=${encodeURIComponent(username)}&pass=${encodeURIComponent(password)}`;
+    return Response.redirect(proxyUrl, 302);
+  }
   const rangeH = request.headers.get('Range');
   let start = 0, end = size - 1, partial = false;
   if (rangeH) {
@@ -867,11 +879,11 @@ export default {
              GROUP BY f.sha256`
           ).bind(webdav.id).all();
           const tasks = [];
+          // 新频道 ID 写死（backend 里存的可能是旧的）
+          const CHAT_ID = -1004364015512;
           for (const r of files.results || []) {
-            let chatId = null;
-            try { chatId = (await decJson(r.tg_auth, env)).chatId; } catch {}
-            if (!chatId) continue;
-            tasks.push({ chat_id: chatId, msg_id: r.tg_message_id, dav_name: r.name, size: r.size, sha256: r.sha256 });
+            if (!r.tg_message_id) continue;
+            tasks.push({ chat_id: CHAT_ID, msg_id: r.tg_message_id, dav_name: r.name, size: r.size, sha256: r.sha256 });
           }
           if (!tasks.length) return json({ ok: true, queued: 0, total: 0 });
           const sr = await fetch('https://tgstream.lyrnox.com/bulk_copy', {
