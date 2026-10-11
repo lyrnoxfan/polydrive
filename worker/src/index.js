@@ -339,12 +339,12 @@ async function serveFile(f, obj, request, env) {
         return new Response('Range Not Satisfiable', { status: 416, headers: { 'Content-Range': `bytes */${size}` } });
       }
     }
-  } else if (size > 512 * 1024) {
-    // 无 Range 请求大文件时，只返回前 512KB（moov 在开头，够起播）
+  } else if (size > 1024 * 1024) {
+    // 无 Range 请求大文件时，只返回前 1MB（moov 约 700KB，够起播）
     // 浏览器收到 206 后会继续发 Range 请求
     partial = true;
     start = 0;
-    end = Math.min(512 * 1024 - 1, size - 1);
+    end = Math.min(1024 * 1024 - 1, size - 1);
   }
   const sc = Math.floor(start / chunkSize), ec = Math.floor(end / chunkSize);
   // 一次查出范围内所有分片（含实际大小与后端凭证），每分片取最优后端
