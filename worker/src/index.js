@@ -289,13 +289,13 @@ async function chunkRangeCached(cacheTag, sha, idx, a, b, r, env, davName, name,
 // 整文件流式输出 (支持 Range, 用于预览/直链)
 async function serveFile(f, obj, request, env) {
   const size = obj.size, chunkSize = obj.chunk_size, total = obj.total_chunks;
-  // 如果是走 ccs 中转的 WebDAV（Worker 直连不上），302 到 streamer 代理
-  // 先查一个分片的后端
+  // 如果是 Worker 直连不上的 WebDAV（IP 直连），302 到 ccs 中转代理
+  // sg-dav.lyrnox.com 走隧道，Worker 可直连，不需要中转
   const firstChunk = await env.DB.prepare(
     `SELECT b.url, b.auth_enc FROM chunks c JOIN backends b ON c.backend_id=b.id
      WHERE c.sha256=? AND b.enabled=1 LIMIT 1`
   ).bind(f.sha256).first();
-  if (firstChunk && firstChunk.url && (firstChunk.url.includes('35.72.248.170') || firstChunk.url.includes('100.69.111.89'))) {
+  if (firstChunk && firstChunk.url && firstChunk.url.includes('35.72.248.170')) {
     const { username, password } = await decJson(firstChunk.auth_enc, env);
     const davUrl = firstChunk.url.replace(/\/+$/, '') + '/' + (f.dav_name || f.name).split('/').map(encodeURIComponent).join('/');
     const proxyUrl = `https://tgstream.lyrnox.com/dav?url=${encodeURIComponent(davUrl)}&user=${encodeURIComponent(username)}&pass=${encodeURIComponent(password)}`;
@@ -549,6 +549,13 @@ async function ensureDavName(env, sha256, fallbackName) {
 }
 // WebDAV 分片读取: 新 key 优先, 404 回退历史 key
 async function davGetChunk(be, davName, sha, idx, total, name, env) {
+  // 导入的外部文件：dav_name 已是完整路径，直接用
+  if (davName && davName.includes('/')) {
+    const directKey = davName.split('/').map(encodeURIComponent).join('/');
+    const r = await davFetch(be, directKey, { method: 'GET' }, env);
+    if (r.status !== 404) return r;
+    await r.arrayBuffer().catch(() => {});
+  }
   for (const k of allWebdavKeys(davName, sha, idx, total, name)) {
     const r = await davFetch(be, k, { method: 'GET' }, env);
     if (r.status !== 404) return r;
