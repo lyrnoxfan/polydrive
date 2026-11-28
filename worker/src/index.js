@@ -312,6 +312,12 @@ async function chunkRangeCached(cacheTag, sha, idx, a, b, r, env, davName, name,
   return buf;
 }
 
+// 判断文件是否为视频（用于「无 Range 请求大文件只返回前 1MB」的视频起播优化）
+function isVideoResource(f) {
+  if (/^video\//i.test((f && f.mime) || '')) return true;
+  return /\.(mp4|mkv|webm|mov|m4v|3gp|avi|ts)$/i.test((f && f.name) || '');
+}
+
 // 整文件流式输出 (支持 Range, 用于预览/直链)
 async function serveFile(f, obj, request, env) {
   const size = obj.size, chunkSize = obj.chunk_size, total = obj.total_chunks;
@@ -339,9 +345,10 @@ async function serveFile(f, obj, request, env) {
         return new Response('Range Not Satisfiable', { status: 416, headers: { 'Content-Range': `bytes */${size}` } });
       }
     }
-  } else if (size > 1024 * 1024) {
-    // 无 Range 请求大文件时，只返回前 1MB（moov 约 700KB，够起播）
-    // 浏览器收到 206 后会继续发 Range 请求
+  } else if (size > 1024 * 1024 && isVideoResource(f)) {
+    // 仅对视频做「无 Range 时先返回前 1MB」优化（moov 约 700KB，够起播；
+    // 浏览器随后会继续发 Range）。图片/压缩包/文档等非视频文件若不发 Range，
+    // 必须整文件返回，否则直链/下载会被截断成 1MB。
     partial = true;
     start = 0;
     end = Math.min(1024 * 1024 - 1, size - 1);
@@ -539,7 +546,6 @@ async function davFetch(be, key, opts, env) {
 
 const chunkKey = (sha, idx) => `${sha}/chunk_${String(idx).padStart(5, '0')}.bin`; // 最旧 key, 仅回退
 const DAV_DIR = 'polydrive-backup';
-const PART_SIZE = 8 * 1024 * 1024; // imgbed Worker 内存 128MB，大分片会爆资源限制
 // WebDAV 备份布局:
 //   单文件: polydrive-backup/<原名>
 //   多分片: polydrive-backup/<原名>/<原名>.pNNNNN.扩展名
@@ -547,10 +553,12 @@ const webdavKey = (davName, idx, total) => {
   if (total === 1) return `${DAV_DIR}/${encodeURIComponent(davName)}`;
   return `${DAV_DIR}/${encodeURIComponent(davName)}/${encodeURIComponent(tgFilename(davName, idx, total))}`;
 };
-// 文件在 WebDAV 上的全部 key（单文件或按 96MB 切片后的分片）
+// 文件在 WebDAV 上的全部 key（单文件, 或多分片按 CHUNK_SIZE 切片）。
+// 必须与上传/复制时使用的 total_chunks(=ceil(size/CHUNK_SIZE)) 保持一致,
+// 否则清理/存在性校验会漏删真实文件或误判分片缺失。
 function webdavKeysForFile(davName, size) {
-  if (!size || size <= PART_SIZE) return [webdavKey(davName, 0, 1)];
-  const total = Math.ceil(size / PART_SIZE);
+  if (!size || size <= CHUNK_SIZE) return [webdavKey(davName, 0, 1)];
+  const total = Math.ceil(size / CHUNK_SIZE);
   const keys = [];
   for (let i = 0; i < total; i++) keys.push(webdavKey(davName, i, total));
   return keys;
@@ -606,7 +614,7 @@ async function davChunkExists(be, davName, sha, idx, total, name, size, env) {
       return r.status !== 404 ? null : false; // 非 404 无法判断 -> null
     } catch { return null; }
   };
-  if (davName && size > PART_SIZE) {
+  if (davName && size > CHUNK_SIZE) {
     // 多分片: 逐个检查，任一 404 即不存在
     for (const k of webdavKeysForFile(davName, size)) {
       const ok = await checkOne(k);
